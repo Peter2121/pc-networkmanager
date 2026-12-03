@@ -33,8 +33,6 @@ private:
     static constexpr short WIFI_CONNECT_RETRY_MSEC = 3000;
     static constexpr int IDLE_REFRESH_TIME_MSEC = 180000;
     static constexpr int ACTIVE_REFRESH_TIME_MSEC = 60000;
-//    static inline const std::string CMD_CONNECT_WIFI_NETWORK = "{ \"SCOPE\" : \"WPA\", \"CMD\" : \"WPA_CONNECT\", \"DATA\" : { \"INTERFACE NAME\" : \"%s\", \"SSID\" : \"%s\" } }";
-//    static inline const std::string CMD_RESET_WPA = "{ \"SCOPE\" : \"WPA\", \"CMD\" : \"WPA_RESET\", \"DATA\" : { \"INTERFACE NAME\" : \"%s\" } }";
 
 public:
    NetworkTray(NMDaemonCheckStatus* nmds);
@@ -43,30 +41,21 @@ public:
    std::unique_ptr<ethernetconfig> dialogEthernetConfig;
 
 private slots:
-//   void openNetManager();
-//   void openDeviceInfo();
    void onActivated(QSystemTrayIcon::ActivationReason);
    void openConfigDlg();
    void openWlanConfigDlg();
    void resetWpaSupplicant();
-//   void monitorStatus(bool noloop=false);
    void checkIfStatus();
    void UpdateStatus();
    void setIdleScanTimeout();
    void setActiveScanTimeout();
    void scanWifi();
-//   void slotRestartNetwork();
-//   void slotTrayActivated(QSystemTrayIcon::ActivationReason);
    void slotQuit();
    void slotSave();
-   void slotGetNetKey(QAction* act);
+   //void slotGetNetKey(QAction* act);
    void slotConnect();
    void slotUpdatePskAndConnect(QString key, QString SSID, bool hexkey, QString security);
    void slotAddNetworkAndConnect(QString key, QString ssid, bool hexkey);
-//   void slotQuickConnect(QString key, QString SSID, bool hexkey);
-//   void slotCheckWifiAvailability();
-//   void slotUpdateIfStatus();
-//   void slotToggleTorMode(bool enable);
    void slotShowIfStatus();
    void slotShowError(QString, QString);
    void slotWifiConnectError(QString, QString);
@@ -114,28 +103,17 @@ private:
    QString LastWifiNetwork;
    int LastWifiPower;
    int numWifiConnectRetries;
-//   void displayTooltip();
    void loadIcons();
    void connectWifiNetwork(QString);
-//   void updateWifiNetworks();
    QFileSystemWatcher *fileWatcherClosed;
-//   QString getLineFromCommandOutput( QString command );
-//   QString getSSIDForIdent();
-//   QString getSignalStrengthForIdent( QString ident );
-//   QString getWirelessSpeedForIdent( QString ident );
-//   QString getMediaForIdent();
    void setTrayIcon();
    QIcon getWifiIcon(int power);
    QString getWifiStatusLine(QPair<QString,int>, bool);
    bool isNetworkConfigured(QString);
-
-//    bool checkTorMode();
-
    QString ifconfigOutput;
    QProcess *runCommandProc;
    QProcess *getIfProc;
    QActionGroup *trayActionGroup;
    QSharedPointer<QVector<QJsonObject>> WPAConfiguredNetworks;
    QScopedPointer<netKey> dialogNetKey;
-   //netKey *dialogNetKey;
 };
