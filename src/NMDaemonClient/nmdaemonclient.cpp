@@ -132,8 +132,16 @@ QJsonObject NMDaemonClient::AsyncSendRequest(QJsonObject json_command)
     int len = (str_cmd.length()<NM_MAXBUF) ? str_cmd.length() : NM_MAXBUF-1;
     buf[len] = 0;
     qDebug() << "AsyncSendRequest: Writing to socket:\n\t" << buf;
-    int len_sent = nmdUnixSocket->write(buf, sizeof(buf));
-    if(len_sent<len+1)
+    // D1 fix: used to write the whole zero-padded sizeof(buf) (8192) bytes,
+    // symmetric with the daemon's own fixed-size replies. The daemon's own
+    // request-side read only consumes sizeof(buf)-1 bytes per call, so the
+    // last padding byte we sent was never read, desyncing every request
+    // after the first on a persistent connection (see nmdaemon's own
+    // PROBLEMS.md, D1). Writing only the real bytes avoids this: a single
+    // read() on the daemon's side returns exactly what's sent, nothing is
+    // ever left stray in the socket.
+    int len_sent = nmdUnixSocket->write(buf, len);
+    if(len_sent<len)
     {
         lastError = QString::fromStdString(nmdUnixSocket->last_error_str());
         qDebug() << "Error writing to socket: " << lastError;
