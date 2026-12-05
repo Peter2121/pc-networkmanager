@@ -1,6 +1,6 @@
 # NetworkTray / NMDaemonClient: known problems
 
-Analysis date: 2026-12-03. Fixed so far: C1, C2, C4, C5, C6; C3 partly (see the **Status** line under each problem). The fix plan is in `FIX_PLAN.md`.
+Analysis date: 2026-12-03. Fixed so far: C1, C2, C4, C5, C6, S2, S7, N1, N2; partly C3, S3, S4, S5, W7; N3 worked around (see the **Status** line under each problem). The fix plan is in `FIX_PLAN.md`.
 
 Symptoms reported:
 - Scan and connect commands show errors.
@@ -97,6 +97,7 @@ Each problem has an ID (C = communication, S = status/icon, W = Wi-Fi connect, N
   - the network list in the menu empties
   - the signal strength becomes 0
 - **Fix:** build the new data in local variables and replace the saved copy only when the request succeeds.
+- **Status: FIXED** (phase 2, 2026-12-05). `UpdateStatusInterfaces`, `UpdateStatusJails` and `UpdateStatusWifi` assign the saved status only after a successful request. In `UpdateStatusWifi`, an interface whose request fails keeps its previous entry.
 
 ### S3. No scan when the interface is up but not associated
 - nmdaemon reports `STATUS = NO_CARRIER` for a wlan that is UP but not associated (`nmdaemon/src/tool.cpp:1058`).
@@ -104,6 +105,9 @@ Each problem has an ID (C = communication, S = status/icon, W = Wi-Fi connect, N
 - `NetworkTray::programInit` skips `UpdateWpaNetworkList` in that case (`NetworkTray.cpp:154-167`).
 - Result: when disconnected, there is no list of networks to connect to. `WPAConfiguredNetworks` stays null, so `slotConnect` silently returns (`:304`).
 - **Fix:** decide from the `UP` flag (the interface is enabled), not from the media status. This also covers the requirement "stop scanning after the wifi interface is disabled, and don't start while it is disabled" (`if_disable_problems.txt`).
+- **Status: PARTLY FIXED** (phase 2, 2026-12-05).
+  - New `NMDaemonCheckStatus::isUp()`. `UpdateStatusWifi` and `ScanWifi` skip a disabled interface, and its network list is dropped. An enabled but unassociated interface gets its list (tested with the fake nmdaemon).
+  - Still open: `NetworkTray::programInit` still skips `UpdateWpaNetworkList` when `NO_CARRIER` (phase 4, W5).
 
 ### S4. Every refresh is done twice
 - The pattern `StopMonitoring(); UpdateStatus(); StartMonitoring();` is used in:
@@ -118,6 +122,13 @@ Each problem has an ID (C = communication, S = status/icon, W = Wi-Fi connect, N
   - Use `StartMonitoring(bool refreshNow = false)`.
   - `Update*()` functions must not touch the timer.
   - `StopMonitoring`/`StartMonitoring` are then only needed around long user operations, if at all.
+- **Status: PARTLY FIXED** (phase 2, 2026-12-05).
+  - Client layer:
+    - The `Update*()` functions no longer touch the timer (tested: it stays stopped after `StopMonitoring()`).
+    - `StartMonitoring(bool refresh_now = true)` added.
+    - `StartMonitoring` now starts the timer even when nmdaemon isn't reachable yet. Before, a tray started before nmdaemon never refreshed.
+  - Still open: NetworkTray still uses the Stop/Update/Start pattern (phase 3).
+  - Side effect: wificonfig and ethernetconfig never call `StartMonitoring`, but their timers used to be started by the `Update*()` functions, so they refreshed in the background every 60 s. In ethernetconfig, that ran `slotFinishLoad` and reset the dialog fields. This no longer happens.
 
 ### S5. Icons
 - `loadIcons()` loads the Wi-Fi icons from the resource file, then replaces them with `QIcon::fromTheme("nm-signal-*")` (`NetworkTray.cpp:708-712`). If the current icon theme lacks those names, the icon is null and the tray shows nothing.
@@ -128,6 +139,8 @@ Each problem has an ID (C = communication, S = status/icon, W = Wi-Fi connect, N
   - **Fix:** keep the last known power, or show a generic "connected" icon.
 - Power is computed as `(|noise| - |signal|) * 4` without any cap, so values above 100% are shown (`nmdaemoncheckstatus.cpp:180, 212, 244`).
   - **Fix:** limit the value to 0..100.
+  - **Status: FIXED** (phase 2, 2026-12-05). One helper, `GetSignalPercent()`, limits the value to 0..100; real scans had given up to 252%. The other icon items are phase 3.
+  - Also fixed in passing: `GetLastNetsWifiDetails` never reset `Security`, so a network without CAPS/IES inherited the security type of the previous network in the list.
 - The wired tray's `StatusAction` always uses `IconWiredConnect` (`NetworkTray.cpp:252`).
 - No tooltip is set on the tray icon.
   - **Fix:** show the interface, SSID, signal and IP address in the tooltip.
@@ -149,6 +162,10 @@ Each problem has an ID (C = communication, S = status/icon, W = Wi-Fi connect, N
 - `GetLastIfWifiNetwork()` (`nmdaemoncheckstatus.cpp:165-167`) skips an interface whose BSSID is empty, so it returns "not connected". The tray then shows disconnected and the "no connection" icon until the next refresh, 1–3 minutes later.
 - **Fix (client, phase 2):** treat the interface as connected when `WIFI_STATUS` has a non-empty SSID and `IF_LIST` reports `ASSOCIATED`, even if the BSSID is empty. Take the signal strength from the strongest scan entry with the same SSID when the BSSID is missing or not in the scan.
 - **Possible nmdaemon follow-up:** `WIFI_STATUS` could fall back to wpa_supplicant's `STATUS` (`bssid=`) when the kernel returns a zero BSSID.
+- **Root cause found (phase 2):** the empty BSSID / empty status came from the client's own periodic `WIFI_SCAN`, which takes the interface out of its connected state (N3, nmdaemon D9).
+- **Status: FIXED** (phase 2, 2026-12-05).
+  - `GetLastIfWifiNetwork` counts an empty BSSID as connected when the SSID is set and `IF_LIST` says `ASSOCIATED`. The strength then comes from the strongest scan entry with that SSID.
+  - With N3 fixed, 4 of 4 refreshes against the real nmdaemon gave the correct status.
 
 ---
 
@@ -191,6 +208,10 @@ Each problem has an ID (C = communication, S = status/icon, W = Wi-Fi connect, N
 - The return value of `nmdStatus->ConnectWifiNetwork()` (`:338`) is ignored.
 - On an exception path (lock timeout, I/O error), neither `successWifiConnect` nor `errorWifiConnect` is emitted, so `StartMonitoring()` is never called.
 - Result strings other than the 4 handled ones (for example `BUSY`, or an empty string) also never restart monitoring.
+- **Status: PARTLY FIXED** (phase 2, 2026-12-05). This was needed because the status updates no longer restart the timer by themselves (S4).
+  - `connectWifiNetwork` restarts monitoring when `ConnectWifiNetwork()` returns false.
+  - `slotWifiConnectError` restarts it for every unhandled result (including nmdaemon's new `TIMEOUT` and `NETID MISMATCH`), and after each key dialog closes (M6, minimal part).
+  - Proper result handling stays in phase 4.
 
 ### W8. Several tray instances share one `NMDaemonCheckStatus`
 - `main.cpp:95-100` creates one tray per interface, all on the same client object.
@@ -205,10 +226,21 @@ Each problem has an ID (C = communication, S = status/icon, W = Wi-Fi connect, N
 ### N1. A failed scan empties the network list
 - If `WIFI_SCAN` fails, the interface is left out of `lastWifiNetStatus` (`nmdaemoncheckstatus.cpp:119-121`, made worse by S2). The menu loses all networks.
 - **Fix:** keep the previous results, and fall back to `WIFI_SCAN_RESULTS`.
+- **Status: FIXED** (phase 2, 2026-12-05). If an active scan fails, `WIFI_SCAN_RESULTS` is tried. If that fails too, or the periodic `WIFI_SCAN_RESULTS` fails, the previous list of that interface is kept (tested with the fake nmdaemon).
 
 ### N2. Periodic active scans on an interface that is in use
 - Every refresh runs an active `WIFI_SCAN` (see also S4). This takes several seconds, and some drivers briefly lose the connection during an active scan. nmdaemon's scan handling also has problems of its own (nmdaemon `PROBLEMS.md` D2).
 - **Fix:** use `WIFI_SCAN_RESULTS` (cached; wpa_supplicant scans by itself) for periodic refreshes, and `WIFI_SCAN` only for the "Scan Wifi" menu action.
+- **Status: FIXED** (phase 2, 2026-12-05).
+  - Periodic refreshes send only `WIFI_SCAN_RESULTS`.
+  - New `ScanWifi(ifname)` does an explicit active scan; wificonfig's "Rescan" uses it, and NetworkTray's "Scan Wifi" will in phase 3.
+  - Trade-off: wpa_supplicant runs no background scan here (`-bgscan`) and the kernel expires cache entries (`scanvalid 60`), so while connected the list can be incomplete. While disconnected, wpa_supplicant scans by itself and the cache is fresh.
+
+### N3. An active `WIFI_SCAN` disconnects the associated interface
+- Found on 2026-12-05 with the real nmdaemon. wlan0 was stable for 60 s with no scans. One `WIFI_SCAN` put it into `no carrier` / `wpa_state=SCANNING`, then it re-associated to another access point of the same network (`3a:07:16:e6:87:54` → `3a:07:16:35:3c:f0`). `WIFI_STATUS` right after the scan was empty.
+- The old periodic refresh did this every 60–180 s. That explains the bouncing status (S7), the BSSID changing between refreshes, and possibly short real connectivity drops.
+- Cause: nmdaemon starts a foreground scan (nmdaemon `PROBLEMS.md` D9).
+- **Status: WORKED AROUND** in the client (phase 2): no active scans in the periodic refresh (N2). The explicit "Scan Wifi" / "Rescan" still briefly reconnects until D9 is fixed in nmdaemon. With the workaround, wlan0 stayed associated through 4 refreshes.
 
 ---
 

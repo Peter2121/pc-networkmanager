@@ -335,7 +335,12 @@ void NetworkTray::connectWifiNetwork(QString ssid)
     nmdStatus->StopMonitoring();
     connect(nmdStatus, SIGNAL(successWifiConnect(QString)), this, SLOT(slotWifiConnectSuccess(QString)));
     connect(nmdStatus, SIGNAL(errorWifiConnect(QString, QString)), this, SLOT(slotWifiConnectError(QString, QString)));
-    nmdStatus->ConnectWifiNetwork(IfName, ssid);
+    // W7 (minimal part, moved forward to phase 2): on a transport error no
+    // success/error signal is emitted, so nobody restarted monitoring. Since
+    // phase 2 the status updates no longer restart the timer by themselves, so
+    // this has to be explicit. StartMonitoring() does nothing if it already runs.
+    if(!nmdStatus->ConnectWifiNetwork(IfName, ssid))
+        nmdStatus->StartMonitoring();
 }
 
 void NetworkTray::slotWifiConnectError(QString ssid, QString result)
@@ -357,6 +362,9 @@ void NetworkTray::slotWifiConnectError(QString ssid, QString result)
         connect(dialogNetKey.data(), SIGNAL( cancel() ), nmdStatus, SLOT( SlotStartMonitoring() ) );
         //Activate the dialog
         dialogNetKey->exec();
+        // M6 (minimal): closing the dialog with the window button emits
+        // neither saved() nor cancel(); make sure monitoring runs again
+        nmdStatus->StartMonitoring();
     }
     else if( result.toStdString() == JSON_PARAM_NOTFOUND )
     {
@@ -368,11 +376,21 @@ void NetworkTray::slotWifiConnectError(QString ssid, QString result)
         connect(dialogNetKey.data(), SIGNAL( cancel() ), nmdStatus, SLOT( SlotStartMonitoring() ) );
         //Activate the dialog
         dialogNetKey->exec();
+        // M6 (minimal): see above
+        nmdStatus->StartMonitoring();
     }
     else if( result.toStdString() == JSON_DATA_ERR_DRV_REQ_FAILED )
     {
         nmdStatus->StartMonitoring();
         QTimer::singleShot(WIFI_CONNECT_RETRY_MSEC, this, [=]() { connectWifiNetwork(ssid); } );
+    }
+    else
+    {
+        // W7 (minimal): any other result - nmdaemon's new TIMEOUT and NETID
+        // MISMATCH, BUSY, ... - used to leave monitoring stopped for good.
+        // Proper handling of these results is phase 4 (W1).
+        qDebug() << "slotWifiConnectError: connect to " << ssid << " failed with " << result;
+        nmdStatus->StartMonitoring();
     }
 }
 

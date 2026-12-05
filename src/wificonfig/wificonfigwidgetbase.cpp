@@ -333,8 +333,13 @@ void wificonfigwidgetbase::loadCountryCodes()
 
 void wificonfigwidgetbase::slotStartRescan()
 {
-    connect(nmd_status, SIGNAL(wifiNetStatusUpdated()), this, SLOT(slotFinishRescan()));
-    nmd_status->UpdateStatus();
+    // X1: used to add one more connection on every rescan, so the list was
+    // rebuilt N times after N rescans
+    connect(nmd_status, SIGNAL(wifiNetStatusUpdated()), this, SLOT(slotFinishRescan()), Qt::UniqueConnection);
+    // N2: an active scan of this interface only, instead of a full status
+    // refresh (interfaces, jails, all wireless interfaces)
+    if(!nmd_status->ScanWifi(DeviceName))
+        slotFinishRescan();     // scan failed: show the previous results
 }
 
 void wificonfigwidgetbase::slotFinishRescan()

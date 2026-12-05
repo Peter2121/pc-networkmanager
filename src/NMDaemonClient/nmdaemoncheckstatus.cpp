@@ -30,14 +30,18 @@ NMDaemonCheckStatus::~NMDaemonCheckStatus()
     delete timerMonitoring;
 }
 
-void NMDaemonCheckStatus::StartMonitoring()
+void NMDaemonCheckStatus::StartMonitoring(bool refresh_now)
 {
     if(isMonitoring)
         return;
+    // S4: used to return here (and never start the timer) when nmdaemon was
+    // not reachable, so a tray started before nmdaemon never refreshed. Now the
+    // timer runs anyway and each refresh tries to reconnect.
     if(!DoConnect())
-        return;
+        qDebug() << "StartMonitoring: nmdaemon not reachable now, will retry on every refresh";
     isMonitoring = true;
-    UpdateStatus();
+    if(refresh_now)
+        UpdateStatus();
     timerMonitoring->start();
 }
 
@@ -58,22 +62,21 @@ bool NMDaemonCheckStatus::UpdateStatusInterfaces()
     QJsonValue json_value;
     QJsonArray json_array;
     QJsonObject json_obj;
-    timerMonitoring->stop();
-    lastIfStatus = QJsonArray();
+    // S2: lastIfStatus is no longer cleared before the request - readers during
+    // the request (nested event loop) or after a failure keep seeing the
+    // previous, complete status.
+    // S4: the monitoring timer is not touched here any more (it used to be
+    // restarted even after StopMonitoring()).
     QString req_string = CMD_GET_SYS_IF_STATUS;
     QJsonObject ret_object = AsyncSendCommandGetResult(req_string, "UpdateStatusInterfaces");
     if(ret_object.empty())
-    {
-        timerMonitoring->start();
         return false;
-    }
     json_value = ret_object.value(QString::fromStdString(JSON_PARAM_DATA));
     json_obj = json_value.toObject();
     json_value = json_obj.value(QString::fromStdString(JSON_PARAM_INTERFACES));
     json_array = json_value.toArray();
     lastIfStatus = json_array;
     emit ifStatusUpdated();
-    timerMonitoring->start();
     return true;
 }
 
@@ -84,63 +87,161 @@ bool NMDaemonCheckStatus::UpdateStatusWifi()
     QJsonArray json_array;
     QString req_string;
     QJsonObject ret_object;
-    QString if_name;
-    bool updated = false;
-    timerMonitoring->stop();
+    QVector<QString> new_wifi_interfaces;
+    QVector<QPair<QString,QJsonObject>> new_net_status;
+    QVector<QPair<QString,QJsonObject>> new_if_status;
+    // S4: the monitoring timer is not touched here any more.
+    // S2: everything is built in local variables and assigned at the end, so
+    // readers never see a half-filled status, and a failed request keeps the
+    // previous data instead of an empty list.
     req_string = CMD_GET_WPA_IF_LIST;
-    wifiInterfaces.clear();
     ret_object = AsyncSendCommandGetResult(req_string, "UpdateStatusWifi-iflist");
     if(ret_object.empty())
-    {
-        timerMonitoring->start();
         return false;
-    }
     json_value = ret_object.value("DATA");
     json_object = json_value.toObject();
     json_value = json_object.value("INTERFACES");
     json_array = json_value.toArray();
     foreach (const QJsonValue &v, json_array)
     {
-        wifiInterfaces.push_back(v.toString());
+        new_wifi_interfaces.push_back(v.toString());
     }
-    if(wifiInterfaces.empty())
+    foreach(const QString &s, new_wifi_interfaces)
     {
-        timerMonitoring->start();
-        return false;
-    }
-    lastWifiNetStatus.clear();
-    foreach(const QString &s, wifiInterfaces)
-    {
-        auto if_status = getIfMedia(s);
-        if(if_status.first == "NO_CARRIER")
+        // S3: decide by the administrative UP flag. STATUS is NO_CARRIER also
+        // for an enabled wlan that is not associated - exactly when the user
+        // needs the list of networks - so it must not prevent the scan.
+        // A disabled interface is not scanned and its list is dropped.
+        if(!isUp(s))
         {
+            qDebug() << "UpdateStatusWifi: interface " << s << " is down, not scanned";
             continue;
         }
-        req_string = QString::asprintf(CMD_WIFI_SCAN.c_str(), s.toStdString().c_str());
-        ret_object = AsyncSendCommandGetResult(req_string, "UpdateStatusWifi-scan");
-        if(ret_object.empty())
+        // N2/N3: the periodic refresh uses the kernel's cached scan results
+        // only. An active WIFI_SCAN on an associated interface takes it out of
+        // the connected state: with the real nmdaemon (2026-12-05) the station
+        // went to "no carrier"/SCANNING and re-associated, often to another AP
+        // of the same network, and WIFI_STATUS right after it was empty. The
+        // old code did that on every refresh (every 60-180 s).
+        // Trade-off: with no background scan (-bgscan) the cache expires
+        // entries (scanvalid 60), so while connected the list can be
+        // incomplete; while disconnected wpa_supplicant scans by itself and the
+        // cache is fresh. Active scans: ScanWifi() only (explicit user action).
+        json_object = ScanWifiInterface(s, false);
+        if(json_object.isEmpty())
+        {
+            // N1: the cached results could not be read - keep the previous
+            // list of this interface rather than emptying the menu
+            foreach(const auto &old, lastWifiNetStatus)
+            {
+                if(old.first == s)
+                {
+                    qDebug() << "UpdateStatusWifi: scan of " << s << " failed, keeping the previous results";
+                    new_net_status.push_back(old);
+                    break;
+                }
+            }
             continue;
-        json_value = ret_object.value("DATA");
-        json_object = json_value.toObject();
-        lastWifiNetStatus.push_back(QPair<QString,QJsonObject>(s, json_object));
-        updated = true;
+        }
+        new_net_status.push_back(QPair<QString,QJsonObject>(s, json_object));
     }
-    lastWifiIfStatus.clear();
-    foreach(const QString &s, wifiInterfaces)
+    foreach(const QString &s, new_wifi_interfaces)
     {
         req_string = QString::asprintf(CMD_WIFI_STATUS.c_str(), s.toStdString().c_str());
         ret_object = AsyncSendCommandGetResult(req_string, "UpdateStatusWifi-status");
         if(ret_object.empty())
+        {
+            // S2: keep the previous status of this interface
+            foreach(const auto &old, lastWifiIfStatus)
+            {
+                if(old.first == s)
+                {
+                    new_if_status.push_back(old);
+                    break;
+                }
+            }
             continue;
+        }
         json_value = ret_object.value("DATA");
         json_object = json_value.toObject();
-        lastWifiIfStatus.push_back(QPair<QString,QJsonObject>(s,json_object));
-        updated = true;
+        new_if_status.push_back(QPair<QString,QJsonObject>(s,json_object));
     }
-    timerMonitoring->start();
-    if(updated)
-        emit wifiNetStatusUpdated();
-    return updated;
+    wifiInterfaces = new_wifi_interfaces;
+    lastWifiNetStatus = new_net_status;
+    lastWifiIfStatus = new_if_status;
+    emit wifiNetStatusUpdated();
+    return true;
+}
+
+QJsonObject NMDaemonCheckStatus::ScanWifiInterface(const QString& ifname, bool active)
+{
+    QJsonObject ret_object;
+    QString req_string;
+    if(active)
+    {
+        req_string = QString::asprintf(CMD_WIFI_SCAN.c_str(), ifname.toStdString().c_str());
+        ret_object = AsyncSendCommandGetResult(req_string, "ScanWifiInterface-scan");
+        if(!ret_object.empty())
+            return ret_object.value(QString::fromStdString(JSON_PARAM_DATA)).toObject();
+        qDebug() << "ScanWifiInterface: active scan of " << ifname << " failed, trying the cached results";
+    }
+    req_string = QString::asprintf(CMD_WIFI_SCAN_RESULTS.c_str(), ifname.toStdString().c_str());
+    ret_object = AsyncSendCommandGetResult(req_string, "ScanWifiInterface-results");
+    if(ret_object.empty())
+        return QJsonObject();
+    return ret_object.value(QString::fromStdString(JSON_PARAM_DATA)).toObject();
+}
+
+void NMDaemonCheckStatus::SetLastWifiNetStatus(const QString& ifname, const QJsonObject& net_status)
+{
+    for(auto &old : lastWifiNetStatus)
+    {
+        if(old.first == ifname)
+        {
+            old.second = net_status;
+            return;
+        }
+    }
+    lastWifiNetStatus.push_back(QPair<QString,QJsonObject>(ifname, net_status));
+}
+
+bool NMDaemonCheckStatus::ScanWifi(QString ifname)
+{
+    // A full refresh is running (we are inside its nested event loop): it scans
+    // anyway and would overwrite our result when it finishes - just make sure
+    // one more refresh follows it.
+    if(updateInProgress)
+    {
+        qDebug() << "ScanWifi: refresh in progress, scheduling a full refresh after it instead";
+        updatePending = true;
+        return true;
+    }
+    if(!isUp(ifname))
+    {
+        qDebug() << "ScanWifi: interface " << ifname << " is down, not scanned";
+        return false;
+    }
+    QJsonObject net_status = ScanWifiInterface(ifname, true);
+    if(net_status.isEmpty())
+        return false;   // N1: previous results stay
+    SetLastWifiNetStatus(ifname, net_status);
+    emit wifiNetStatusUpdated();
+    emit statusUpdated();
+    return true;
+}
+
+bool NMDaemonCheckStatus::isUp(QString if_name) const
+{
+    foreach (const QJsonValue &v, lastIfStatus)
+    {
+        auto json_object = v.toObject();
+        if(json_object.value(QString::fromStdString(JSON_PARAM_IF_NAME)).toString() == if_name)
+        {
+            auto json_value = json_object.value(QString::fromStdString(JSON_PARAM_UP));
+            return json_value.isBool() ? json_value.toBool() : true;
+        }
+    }
+    return true;    // no IF_LIST data for it (yet) - don't skip it
 }
 
 void NMDaemonCheckStatus::UpdateStatus()
@@ -163,6 +264,8 @@ void NMDaemonCheckStatus::UpdateStatus()
         UpdateStatusJails();
         UpdateStatusWifi();
     }
+    // One notification for the whole refresh, after all parts are saved
+    emit statusUpdated();
     if(updatePending)
     {
         updatePending = false;
@@ -173,41 +276,71 @@ void NMDaemonCheckStatus::UpdateStatus()
 
 QPair<QString,int> NMDaemonCheckStatus::GetLastIfWifiNetwork(QString ifname) const
 {
+    // Returns <SSID, signal %>. Empty SSID = not connected. Signal 0 = connected,
+    // but the strength is unknown (the network is not in the last scan).
     QPair<QString,int> ret_status;
     QString bssid;
-    QJsonObject json_object;
-    QJsonValue json_value;
+    QString ssid;
     QJsonArray json_array;
-    int isig=0, inoi=0;
 
     foreach(const auto &ifst, lastWifiIfStatus)
     {
-        if(ifst.first == ifname)
+        if(ifst.first != ifname)
+            continue;
+        bssid = ifst.second.value("BSSID").toString();
+        ssid = ifst.second.value("SSID").toString();
+        if(ssid.isEmpty())
+            return ret_status;  // not connected
+        if(bssid.isEmpty())
         {
-            bssid = ifst.second.value("BSSID").toString();
-            if(bssid.isEmpty())
+            // S7: the kernel reports no BSSID while the interface is briefly out
+            // of its connected state (e.g. a background scan), although it stays
+            // associated - seen with the real nmdaemon in 1 of 4 refreshes. Trust
+            // IF_LIST's media state then. Without association, a non-empty SSID
+            // is only the network wpa_supplicant is trying to join.
+            if(getIfMedia(ifname).first != "ASSOCIATED")
+                return ret_status;  // not connected
+            qDebug() << "GetLastIfWifiNetwork: " << ifname << " has SSID " << ssid << " but no BSSID; associated, so considered connected";
+        }
+        ret_status.first = ssid;
+        foreach(const auto &netst, lastWifiNetStatus)
+        {
+            if(netst.first != ifname)
                 continue;
-            ret_status.first = ifst.second.value("SSID").toString();
-            foreach(const auto &netst, lastWifiNetStatus)
+            json_array = netst.second.value("NETWORKS").toArray();
+            // Strength of the connected access point (by BSSID) ...
+            if(!bssid.isEmpty())
             {
-                if(netst.first == ifname)
+                foreach(const auto &net, json_array)
                 {
-                    json_array = netst.second.value("NETWORKS").toArray();
-                    foreach(const auto &net, json_array)
+                    if(bssid == net.toObject().value("BSSID").toString())
                     {
-                        if(bssid == net.toObject().value("BSSID").toString())
-                        {
-                            isig = qAbs(net.toObject().value("SIGNAL").toInt());
-                            inoi = qAbs(net.toObject().value("NOISE").toInt());
-                            ret_status.second = (inoi-isig)*4;
-                            return ret_status;
-                        }
+                        ret_status.second = GetSignalPercent(net.toObject());
+                        return ret_status;
                     }
                 }
             }
+            // ... else (S7: no BSSID, or the AP is missing from the scan) the
+            // strongest access point with the same SSID
+            foreach(const auto &net, json_array)
+            {
+                if(ssid == net.toObject().value("SSID").toString())
+                    ret_status.second = qMax(ret_status.second, GetSignalPercent(net.toObject()));
+            }
         }
+        return ret_status;
     }
     return ret_status;
+}
+
+int NMDaemonCheckStatus::GetSignalPercent(const QJsonObject& net)
+{
+    // nmdaemon: SIGNAL = rssi/2 + noise (dBm), NOISE in dBm, so |noise|-|signal|
+    // is the SNR in dB. 25 dB SNR or more = 100 %. S5: clamp - real scans gave
+    // values up to 252 %.
+    const int isig = qAbs(net.value("SIGNAL").toInt());
+    const int inoi = qAbs(net.value("NOISE").toInt());
+    return qBound(0, (inoi-isig)*4, 100);
 }
 
 QVector<QPair<QString,int>> NMDaemonCheckStatus::GetLastNetsWifiPower(QString ifname) const
@@ -217,7 +350,6 @@ QVector<QPair<QString,int>> NMDaemonCheckStatus::GetLastNetsWifiPower(QString if
     QJsonObject json_object;
     QJsonArray json_array;
     QJsonValue json_value;
-    int isig=0, inoi=0;
 
     foreach(const auto &netst, lastWifiNetStatus)
     {
@@ -226,12 +358,10 @@ QVector<QPair<QString,int>> NMDaemonCheckStatus::GetLastNetsWifiPower(QString if
             json_array = netst.second.value("NETWORKS").toArray();
             foreach(const auto &net, json_array)
             {
-                isig = qAbs(net.toObject().value("SIGNAL").toInt());
-                inoi = qAbs(net.toObject().value("NOISE").toInt());
                 net_status.first = net.toObject().value("SSID").toString();
                 if(net_status.first.isEmpty())
                     net_status.first = net.toObject().value("BSSID").toString();
-                net_status.second = (inoi-isig)*4;
+                net_status.second = GetSignalPercent(net.toObject());   // S5
                 //if(net_status.second>5) {
                 nets_power.append(net_status);
                 //}
@@ -248,7 +378,6 @@ QVector<WifiNetworkDetails> NMDaemonCheckStatus::GetLastNetsWifiDetails(QString 
     QJsonObject json_object;
     QJsonArray json_array;
     QJsonValue json_value;
-    int isig=0, inoi=0;
     QString caps, ies;
 
     foreach(const auto &netst, lastWifiNetStatus)
@@ -258,12 +387,13 @@ QVector<WifiNetworkDetails> NMDaemonCheckStatus::GetLastNetsWifiDetails(QString 
             json_array = netst.second.value("NETWORKS").toArray();
             foreach(const auto &net, json_array)
             {
-                isig = qAbs(net.toObject().value("SIGNAL").toInt());
-                inoi = qAbs(net.toObject().value("NOISE").toInt());
                 details.SSID = net.toObject().value("SSID").toString();
                 if(details.SSID.isEmpty())
                     details.SSID = net.toObject().value("BSSID").toString();
-                details.Power = (inoi-isig)*4;
+                details.Power = GetSignalPercent(net.toObject());    // S5
+                // Was never reset: a network without CAPS/IES inherited the
+                // security type of the previous network in the list
+                details.Security.clear();
                 if(details.Power>5)
                 {
                     caps = net.toObject().value("CAPS").toString();
@@ -406,20 +536,16 @@ bool NMDaemonCheckStatus::UpdateStatusJails()
     QJsonArray json_array;
     if(!DoConnect())
         return false;
-    timerMonitoring->stop();
-    lastJailStatus = QJsonArray();
+    // S2: keep the previous jail list until the new one has arrived
+    // S4: the monitoring timer is not touched here any more
     QString req_string = CMD_GET_SYS_JAIL_LIST;
     QJsonObject ret_object = AsyncSendCommandGetResult(req_string, "UpdateStatusJails");
     if(ret_object.empty())
-    {
-        timerMonitoring->start();
         return false;
-    }
     json_value = ret_object.value(QString::fromStdString(JSON_PARAM_DATA)).toObject().value(QString::fromStdString(JSON_PARAM_JAILS));
     json_array = json_value.toArray();
     lastJailStatus = json_array;
     emit jailStatusUpdated();
-    timerMonitoring->start();
     return true;
 }
 

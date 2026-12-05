@@ -193,6 +193,12 @@ Goal: the saved status is always complete and consistent; there is exactly one "
 
 ## Progress
 - **Phase 1: DONE (2026-12-05).** C1b, C2, C4, C5 and C6 fixed; C3 partly (short-term guard). Tested with a fake nmdaemon and the real one, including `service nmdaemon restart`. See the **Status** lines in `PROBLEMS.md`.
+- **Phase 2: DONE (2026-12-05).** S2, S5 (strength cap), S7, N1 and N2 fixed; S3 and S4 in the client layer; new `statusUpdated()` signal and `ScanWifi()`. Tested with a fake nmdaemon (all cases) and the real one (read-only).
+  - **Changed vs. the plan:**
+    - **N3 / nmdaemon D9:** an active `WIFI_SCAN` disconnects an associated interface, so periodic refreshes use only `WIFI_SCAN_RESULTS`. Active scans happen only via `ScanWifi()`.
+    - **W7 / M6 minimal part:** moved forward from phase 4. Monitoring is restarted on every connect-error path, because the status updates no longer restart the timer by themselves.
+    - **X1 (wificonfig):** "Rescan" uses `ScanWifi()` and no longer adds a connection per click.
+  - **For phase 3:** while D9 is open, the menu-open handler should *not* start an active scan (it would reconnect wlan0 every time the menu opens). Only the explicit "Scan Wifi" action should call `ScanWifi()`. Until phase 3, "Scan Wifi" in the tray only refreshes the cached results.
 
 ## Housekeeping
 - After each phase, mark the fixed IDs in `PROBLEMS.md`.

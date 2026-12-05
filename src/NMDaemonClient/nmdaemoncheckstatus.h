@@ -37,6 +37,14 @@ protected:
 //    bool isWaitingForData;
     QTimer *timerMonitoring;
     NMDaemonSpy* spy;
+    // N1: scan one wireless interface. Active scan (WIFI_SCAN) if 'active',
+    // falling back to the cached results (WIFI_SCAN_RESULTS) when it fails.
+    // Returns the DATA object, empty if both failed.
+    QJsonObject ScanWifiInterface(const QString&, bool active);
+    // Replace (or add) the saved scan result of one interface
+    void SetLastWifiNetStatus(const QString&, const QJsonObject&);
+    // S5: signal strength in percent (0..100) from SIGNAL/NOISE of a scan entry
+    static int GetSignalPercent(const QJsonObject&);
 public slots:
         void UpdateStatus();
         void SlotStartMonitoring();
@@ -46,12 +54,27 @@ public:
     NMDaemonCheckStatus(int);  // msec
     NMDaemonCheckStatus();
     ~NMDaemonCheckStatus();
-    void StartMonitoring();
+    // S4: refresh_now=false starts only the timer, for a caller that has just
+    // refreshed itself. Monitoring starts even if nmdaemon is not reachable
+    // yet - the next refresh reconnects (see NMDaemonClient::ResetConnection).
+    void StartMonitoring(bool refresh_now = true);
     void StopMonitoring();
     void SetInterval(int);
+    // S2/S4: these never touch timerMonitoring, and keep the previously saved
+    // status when their request fails
     bool UpdateStatusInterfaces();
     bool UpdateStatusJails();
     bool UpdateStatusWifi();
+    // N1/N2: explicit active scan of one interface ("Scan Wifi", wificonfig
+    // "Rescan"). Emits wifiNetStatusUpdated() and statusUpdated().
+    // N3: with the current nmdaemon, an active scan briefly disconnects an
+    // associated interface (nmdaemon PROBLEMS.md D9) - call it only on an
+    // explicit user request. The periodic refresh uses cached results.
+    bool ScanWifi(QString);
+    // S3: administrative UP flag from IF_LIST (unlike STATUS, which is NO_CARRIER
+    // both for a disabled interface and for an enabled but unassociated wlan).
+    // Unknown interface (no IF_LIST data yet) -> true, so it is not skipped.
+    bool isUp(QString) const;
     QJsonArray getLastIfStatus() const { return lastIfStatus; }
     QJsonArray getLastJailStatus() const { return lastJailStatus; }
     QVector<QPair<QString,QJsonObject>> getLastWifiNetStatus() const { return lastWifiNetStatus; }
@@ -66,6 +89,9 @@ public:
     std::unique_ptr<QVector<QString>> GetLastJailsIPv4();
     std::unique_ptr<QVector<QString>> GetLastJailsIPv6();
     signals:
+        // Emitted once at the end of every full refresh (UpdateStatus) and
+        // after ScanWifi - the one signal a status display needs
+        void statusUpdated();
         void wifiIfListUpdated();
         void ifStatusUpdated();
         void jailStatusUpdated();
