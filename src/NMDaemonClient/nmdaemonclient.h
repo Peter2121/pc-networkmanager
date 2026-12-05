@@ -14,6 +14,9 @@
 #include <QtConcurrent>
 #include <QSharedPointer>
 #include <functional>
+#include <atomic>
+#include <mutex>
+#include <chrono>
 #include <unistd.h>
 #include <sockpp/unix_connector.h>
 #include <sockpp/version.h>
@@ -85,14 +88,28 @@ protected:
     static constexpr std::chrono::milliseconds WAIT_TIME = std::chrono::milliseconds(200);
     static constexpr int WAIT_CYCLES = 10;
     //QLocalSocket* nmdSocket;
+    // C2/C5: one request at a time may own the socket; a request waits at most
+    // this long for the lock. Must be longer than the longest read timeout,
+    // otherwise a request queued behind a legitimately long one (WPA_CONNECT)
+    // would fail spuriously.
+    static constexpr int LOCK_WAIT_MSEC = 100000;
+    static constexpr int WRITE_WAIT_TIME_MSEC = 5000;
     sockpp::unix_connector* nmdUnixSocket;
     QString socketPath;
     bool isPersistentConn;
-    bool isConnected;
+    // Written from async++ pool threads (inside AsyncSendRequest) and read from
+    // the main thread (StartMonitoring etc.)
+    std::atomic<bool> isConnected;
+    // Serializes DoConnect / DoDisconnect / ResetConnection between threads
+    std::recursive_mutex connAccess;
     char buf[NM_MAXBUF];
     //NMDaemonSpy* spy;
     bool DoConnect();
     bool DoDisconnect();
+    // C2: drop the connection after an I/O error or timeout, so the next
+    // request reconnects and a late reply can't be taken for the next request's
+    void ResetConnection();
+    int GetReadTimeoutMsec(const QJsonObject&) const;
     void readData();
     QString lastError;
     QJsonObject lastJsonReceived;
@@ -118,9 +135,17 @@ protected:
     int GetWpaNetworkId(QString, QString);
     QJsonObject GetJsonForRcConf(EthernetConfigData*);
 public:
-    static int constexpr DEFAULT_READ_WAIT_TIME_MSEC = 5000;
-    static int constexpr SCAN_READ_WAIT_TIME_MSEC = 15000;
-    static int constexpr CONNECT_READ_WAIT_TIME_MSEC = 20000;
+    // C2: read timeouts for one reply. nmdaemon serializes the work of ALL its
+    // clients (static work_access mutex), so a reply can be delayed by another
+    // client's long request - hence generous values.
+    // Daemon worst cases (nmdaemon/src/nmworkerwpa.*, nmworkerieee80211.*):
+    // every wpa_supplicant control command costs >= 300 ms, REASSOCIATE waits
+    // up to 2*50*300 ms = 30 s, then the interface down/up workaround waits up
+    // to another ~30 s; WIFI_SCAN waits up to 5 s per PF_ROUTE read.
+    static int constexpr DEFAULT_READ_WAIT_TIME_MSEC = 30000;
+    static int constexpr SCAN_READ_WAIT_TIME_MSEC = 30000;
+    static int constexpr CONNECT_READ_WAIT_TIME_MSEC = 90000;   // WPA_CONNECT, WPA_SELECT, WPA_REASSOC
+    static int constexpr WPA_LIST_DETAILED_READ_WAIT_TIME_MSEC = 90000;  // WPA_LIST with DETAILS:true
     static inline const QString WIFI_SECURITY_ERROR = "ERROR";
     static inline const QString WIFI_SECURITY_OPEN = "OPEN";
     static inline const QString WIFI_SECURITY_WEP = "WEP";

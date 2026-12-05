@@ -28,6 +28,12 @@ protected:
     QVector<QPair<QString,QJsonObject>> lastWifiIfStatus;  // <ifname,status>
     QVector<QString> wifiInterfaces;
     bool isMonitoring;
+    // C3 (short-term): requests spin a nested event loop, so the timer, menu or
+    // user actions can call UpdateStatus() while one is still running. Only one
+    // runs at a time; a call made meanwhile is remembered and run once after.
+    // Main thread only.
+    bool updateInProgress;
+    bool updatePending;
 //    bool isWaitingForData;
     QTimer *timerMonitoring;
     NMDaemonSpy* spy;

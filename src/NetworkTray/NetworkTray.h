@@ -57,7 +57,7 @@ private slots:
    void slotUpdatePskAndConnect(QString key, QString SSID, bool hexkey, QString security);
    void slotAddNetworkAndConnect(QString key, QString ssid, bool hexkey);
    void slotShowIfStatus();
-   void slotShowError(QString, QString);
+   void slotShowError(QString source, QString message);
    void slotWifiConnectError(QString, QString);
    void slotWifiConnectSuccess(QString);
    void slotWifiEnableError(QString, QString);

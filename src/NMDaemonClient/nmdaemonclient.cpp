@@ -29,8 +29,11 @@ NMDaemonClient::~NMDaemonClient()
 
 bool NMDaemonClient::DoConnect()
 {
+    std::lock_guard<std::recursive_mutex> lk(connAccess);
     if(isConnected)
         return true;
+    // sockpp's connect() (re)creates the socket handle, so this also works
+    // after ResetConnection() closed it
     bool ok = nmdUnixSocket->connect(sockpp::unix_address(socketPath.toStdString()));
     if(!ok)
     {
@@ -45,6 +48,7 @@ bool NMDaemonClient::DoConnect()
 
 bool NMDaemonClient::DoDisconnect()
 {
+    std::lock_guard<std::recursive_mutex> lk(connAccess);
     if(!isConnected)
         return true;
     if(!nmdUnixSocket->close())
@@ -55,6 +59,37 @@ bool NMDaemonClient::DoDisconnect()
     isConnected = false;
     emit disconnected();
     return true;
+}
+
+void NMDaemonClient::ResetConnection()
+// C2: called after any I/O error or timeout on the nmdaemon socket. The
+// stream can't be trusted any more (a late reply would be read as the reply
+// to the next request), so close it unconditionally; the next request
+// reconnects in DoConnect(). Also covers an nmdaemon restart.
+{
+    std::lock_guard<std::recursive_mutex> lk(connAccess);
+    qDebug() << "ResetConnection: closing connection to " << socketPath;
+    if(nmdUnixSocket->is_open())
+        nmdUnixSocket->close();
+    if(isConnected)
+    {
+        isConnected = false;
+        emit disconnected();
+    }
+}
+
+int NMDaemonClient::GetReadTimeoutMsec(const QJsonObject& json_command) const
+// C2: how long to wait for the reply to this request (see the constants in nmdaemonclient.h)
+{
+    const QString cmd = json_command.value(QString::fromStdString(JSON_PARAM_CMD)).toString();
+    if( (cmd == "WPA_CONNECT") || (cmd == "WPA_SELECT") || (cmd == "WPA_REASSOC") )
+        return CONNECT_READ_WAIT_TIME_MSEC;
+    if( (cmd == "WIFI_SCAN") || (cmd == "WPA_SCAN") )
+        return SCAN_READ_WAIT_TIME_MSEC;
+    if( (cmd == "WPA_LIST") &&
+        json_command.value(QString::fromStdString(JSON_PARAM_DATA)).toObject().value(QString::fromStdString(JSON_PARAM_DETAILS)).toBool() )
+        return WPA_LIST_DETAILED_READ_WAIT_TIME_MSEC;
+    return DEFAULT_READ_WAIT_TIME_MSEC;
 }
 
 QString NMDaemonClient::GetLastError()
@@ -77,60 +112,60 @@ void NMDaemonClient::slotDataReceived()
     }
     if(!isPersistentConn)
         DoDisconnect();
-    if(writeSocket.available() == 0)
-        writeSocket.release();
+    // C5: this slot belongs to the old asynchronous read path (sendRequest /
+    // readData, no longer used). It must not release writeSocket: the lock is
+    // owned and released only by AsyncSendRequest, and an extra release()
+    // here would let two requests use the socket at the same time.
     if(!json_received.empty() && (json_received != lastJsonReceived) )
     {
         lastJsonReceived = json_received;
         emit dataReady(json_received);
     }
 }
-QJsonObject NMDaemonClient::AsyncSendRequest(QJsonObject json_command)
-{
-    std::string str_cmd = QJsonDocument(json_command).toJson(QJsonDocument::Compact).toStdString();
-    auto json_received = QJsonObject();
 
+QJsonObject NMDaemonClient::AsyncSendRequest(QJsonObject json_command)
+// NOTE: this runs on an async++ pool thread (AsynStep::Run spawns it), NOT on
+// the Qt main thread: no Qt event processing here, and no writes to state the
+// main thread reads without synchronization (lastJsonReceived is therefore no
+// longer updated here - callers use the returned object, see C4).
+{
+    const std::string str_cmd = QJsonDocument(json_command).toJson(QJsonDocument::Compact).toStdString();
+    const QString qstr_cmd = QString::fromStdString(str_cmd);
+    QJsonObject json_received;
+
+    // C1b: requests that don't fit one buffer used to be cut silently by
+    // strlcpy, and nmdaemon then received invalid JSON
+    if(str_cmd.length() >= NM_MAXBUF)
+    {
+        qDebug() << "AsyncSendRequest: request is too long (" << str_cmd.length() << " bytes, maximum " << NM_MAXBUF-1 << "), not sent";
+        throw AsynStepException("AsyncSendRequest: request too long");
+    }
+
+    // C5: one request at a time owns the socket. tryAcquire is atomic (the old
+    // available()-then-acquire() could let two threads pass the check), and the
+    // releaser gives the lock back exactly once on every exit path, exceptions
+    // included.
+    if(!writeSocket.tryAcquire(1, LOCK_WAIT_MSEC))
+    {
+        qDebug() << "AsyncSendRequest: Cannot acquire write lock on nmdaemon socket within " << LOCK_WAIT_MSEC << " msec for request " << qstr_cmd;
+        throw AsynStepException("AsyncSendRequest: Cannot acquire write lock on nmdaemon socket");
+    }
+    QSemaphoreReleaser lock_releaser(writeSocket);
+
+    // Connect only while holding the lock, so two threads can't (re)connect at once
     if(!DoConnect())
     {
         throw AsynStepException("AsyncSendRequest: DoConnect failed");
     }
-    if(writeSocket.available()>0)
-    {
-        qDebug() << "AsyncSendRequest: writeSocket.acquire() direct for request " << QString::fromStdString(str_cmd);
-        writeSocket.acquire();
-    }
-    else
-    {
-        bool available = false;
-        int i=0,imax=200;
-        long wt=50;
-        for(i=0; i<imax; i++)
-        {
-            QCoreApplication::processEvents();
-            std::this_thread::sleep_for(std::chrono::milliseconds(wt));
-            if(writeSocket.available()>0)
-            {
-                available=true;
-                break;
-            }
-        }
-        if(available)
-        {
-            qDebug() << "AsyncSendRequest: writeSocket.acquire() after waiting during " << (i-1)*wt << "msec for request " << QString::fromStdString(str_cmd);
-            writeSocket.acquire();
-        }
-        else
-        {
-            qDebug() << "AsyncSendRequest: Cannot acquire write lock on nmdaemon socket for request " << QString::fromStdString(str_cmd);
-            throw AsynStepException("AsyncSendRequest: Cannot acquire write lock on nmdaemon socket");
-        }
-    }
 
-    lastJsonReceived = QJsonObject();
+    // C2: never block forever waiting for nmdaemon
+    const int read_timeout_msec = GetReadTimeoutMsec(json_command);
+    nmdUnixSocket->read_timeout(std::chrono::milliseconds(read_timeout_msec));
+    nmdUnixSocket->write_timeout(std::chrono::milliseconds(WRITE_WAIT_TIME_MSEC));
+
     memset(buf, 0, sizeof(buf));
-    strlcpy(buf, str_cmd.c_str(), NM_MAXBUF);
-    int len = (str_cmd.length()<NM_MAXBUF) ? str_cmd.length() : NM_MAXBUF-1;
-    buf[len] = 0;
+    memcpy(buf, str_cmd.c_str(), str_cmd.length());
+    const ssize_t len = str_cmd.length();
     qDebug() << "AsyncSendRequest: Writing to socket:\n\t" << buf;
     // D1 fix: used to write the whole zero-padded sizeof(buf) (8192) bytes,
     // symmetric with the daemon's own fixed-size replies. The daemon's own
@@ -140,37 +175,49 @@ QJsonObject NMDaemonClient::AsyncSendRequest(QJsonObject json_command)
     // PROBLEMS.md, D1). Writing only the real bytes avoids this: a single
     // read() on the daemon's side returns exactly what's sent, nothing is
     // ever left stray in the socket.
-    int len_sent = nmdUnixSocket->write(buf, len);
-    if(len_sent<len)
+    const ssize_t len_sent = nmdUnixSocket->write(buf, len);
+    if(len_sent != len)
     {
-        lastError = QString::fromStdString(nmdUnixSocket->last_error_str());
-        qDebug() << "Error writing to socket: " << lastError;
-        writeSocket.release();
-        throw AsynStepException("AsyncSendRequest: Error writing to socket " + nmdUnixSocket->last_error_str());
+        const std::string err = nmdUnixSocket->last_error_str();
+        qDebug() << "AsyncSendRequest: Error writing to socket (" << len_sent << " of " << len << " bytes sent): " << QString::fromStdString(err);
+        ResetConnection();
+        throw AsynStepException("AsyncSendRequest: Error writing to socket " + err);
     }
 
+    // nmdaemon always replies with exactly NM_MAXBUF bytes (zero-padded JSON).
+    // Anything else - error, EOF, timeout, partial reply - leaves the stream
+    // out of step, so the connection is reset (C2).
     memset(buf, 0, sizeof(buf));
-    int n = nmdUnixSocket->read_n(buf, sizeof(buf));
-    qDebug() << "AsyncSendRequest: Received from socket:\n\t" << buf;
-    if(n<=0)
+    const ssize_t n = nmdUnixSocket->read_n(buf, sizeof(buf));
+    if(n != (ssize_t)sizeof(buf))
     {
-        lastError = QString::fromStdString(nmdUnixSocket->last_error_str());
-        qDebug() << "AsyncSendRequest: Error reading from socket: " << lastError;
-        writeSocket.release();
-        throw AsynStepException("AsyncSendRequest: Error reading from socket " + nmdUnixSocket->last_error_str());
+        std::string err;
+        if(n < 0)
+        {
+            const int errnum = nmdUnixSocket->last_error();
+            if( (errnum == EAGAIN) || (errnum == EWOULDBLOCK) )
+                err = "no reply within " + std::to_string(read_timeout_msec) + " msec";
+            else
+                err = nmdUnixSocket->last_error_str();
+        }
+        else if(n == 0)
+            err = "connection closed by nmdaemon";
+        else
+            err = "incomplete reply (" + std::to_string(n) + " of " + std::to_string(sizeof(buf)) + " bytes)";
+        qDebug() << "AsyncSendRequest: Error reading reply to request " << qstr_cmd << ": " << QString::fromStdString(err);
+        ResetConnection();
+        throw AsynStepException("AsyncSendRequest: Error reading from socket: " + err);
     }
+    buf[sizeof(buf)-1] = 0;
+    qDebug() << "AsyncSendRequest: Received from socket:\n\t" << buf;
 
-    QString qstr_received = QString(buf);
-    //qDebug() << "AsyncSendRequest: Received from socket: " << qstr_received;
-    QJsonDocument qjdoc_received = QJsonDocument::fromJson(qstr_received.toUtf8());
+    QJsonDocument qjdoc_received = QJsonDocument::fromJson(QByteArray(buf));
     if( !qjdoc_received.isNull() && qjdoc_received.isObject() )
         json_received = qjdoc_received.object();
+    else
+        qDebug() << "AsyncSendRequest: reply is not a JSON object";
     if(!isPersistentConn)
         DoDisconnect();
-    if(writeSocket.available() == 0)
-        writeSocket.release();
-    if(!json_received.empty() && (json_received != lastJsonReceived) )
-        lastJsonReceived = json_received;
     return json_received;
 }
 
@@ -827,7 +874,7 @@ void NMDaemonClient::slotCheckDataResult(QJsonObject data)
         }
         else
         {
-            emit dataError(QJsonDocument(data).toJson(QJsonDocument::Compact), src);
+            emit dataError(src, QJsonDocument(data).toJson(QJsonDocument::Compact));  // C6: (source, message), like every other dataError
         }
     }
 }
@@ -863,7 +910,7 @@ bool NMDaemonClient::IsDhcp4Enabled(QString ifname)
     if(ret_object.empty())
         return status;
 
-    json_value = lastJsonReceived.value(QString::fromStdString(JSON_PARAM_DATA));
+    json_value = ret_object.value(QString::fromStdString(JSON_PARAM_DATA));
     json_object = json_value.toObject();
     if(!json_object.empty())
     {
@@ -1092,7 +1139,7 @@ QPair<QString, QString> NMDaemonClient::GetRouteDefault4()
     {
         return QPair<QString, QString>("", "");
     }
-    json_value = lastJsonReceived.value(QString::fromStdString(JSON_PARAM_DATA));
+    json_value = ret_object.value(QString::fromStdString(JSON_PARAM_DATA));
     json_object = json_value.toObject();
     json_value = json_object.value(QString::fromStdString(JSON_PARAM_IPV4_GW));
     def_route_addr4 = json_value.toString();
@@ -1107,7 +1154,7 @@ QPair<QString, QString> NMDaemonClient::GetRouteDefault4()
     {
         return QPair<QString, QString>("", "");
     }
-    json_value = lastJsonReceived.value(QString::fromStdString(JSON_PARAM_DATA));
+    json_value = ret_object.value(QString::fromStdString(JSON_PARAM_DATA));
     json_object = json_value.toObject();
     json_value = json_object.value(QString::fromStdString(JSON_PARAM_ROUTES));
     json_array = json_value.toArray();

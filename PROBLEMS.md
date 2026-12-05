@@ -1,6 +1,6 @@
 # NetworkTray / NMDaemonClient: known problems
 
-Analysis date: 2026-12-03. Nothing below has been fixed yet.
+Analysis date: 2026-12-03. Fixed so far: C1, C2, C4, C5, C6; C3 partly (see the **Status** line under each problem). The fix plan is in `FIX_PLAN.md`.
 
 Symptoms reported:
 - Scan and connect commands show errors.
@@ -22,6 +22,7 @@ Each problem has an ID (C = communication, S = status/icon, W = Wi-Fi connect, N
 - If the next request arrives before nmdaemon reads that leftover byte, nmdaemon reads `"\0{...next request...}"`. `std::string(buf)` of that is empty, so the request is silently ignored.
 - The client then blocks in `read_n()` (`nmdaemonclient.cpp:145`), which has no timeout. The lock is never released. Every later request waits 10 s and fails with "Cannot acquire write lock" (see the old log in `error-add-network.txt`).
 - **Fix:** write only `strlen(json) + 1` bytes. This matches the existing check `len_sent < len+1`.
+- **Status: FIXED** in commit `92bd1df` (2026-12-05). `AsyncSendRequest` writes only the request bytes (`write(buf, len)`, without the terminating zero). On the nmdaemon side, `sock_receiver()` now also accepts several JSON requests arriving in one `read()` (nmdaemon `PROBLEMS.md`, D1). Still not handled by nmdaemon: one request split across two `read()` calls ("Problem 2"). Client requests are small and sent with a single `write()`, so this doesn't occur in practice; requests of 8191 bytes or more are refused by the client (C1b, phase 1).
 
 ### C2. No read timeout, and no reconnection after an error
 - `read_n()` can block forever (see C1).
@@ -31,6 +32,10 @@ Each problem has an ID (C = communication, S = status/icon, W = Wi-Fi connect, N
   - Set a read timeout that depends on the command (scan and connect take longer).
   - On timeout or any I/O error, close the socket and set `isConnected = false`, so the next request reconnects.
   - Closing is required after a timeout: a late reply would otherwise be read as the reply to the next request.
+- **Status: FIXED** (phase 1, 2026-12-05).
+  - Read timeouts per command: 30 s by default and for scans, 90 s for `WPA_CONNECT` / `WPA_SELECT` / `WPA_REASSOC` and for `WPA_LIST` with `DETAILS`. Write timeout 5 s.
+  - On a write error, read error, end of connection, timeout or partial reply, `ResetConnection()` closes the socket; the next request reconnects.
+  - Tested against a fake nmdaemon (no reply → reset after 30 s, then reconnect; server closes → immediate reset, then reconnect) and against the real nmdaemon (`service nmdaemon restart` while requests were running: one failed request, the next one reconnected).
 
 ### C3. Requests run inside each other, and shared state is accessed from several threads
 - `AsynStep::Run()` (`asynstep.hpp`) runs the request on an async++ pool thread. Meanwhile it keeps calling `QCoreApplication::processEvents()` on the main thread.
@@ -42,22 +47,34 @@ Each problem has an ID (C = communication, S = status/icon, W = Wi-Fi connect, N
   - Add a guard so that `UpdateStatus()` doesn't start while a refresh is already running; skip it or mark it pending.
   - Ignore tray actions while a connect operation is in progress.
 - **Fix (long term):** move all socket I/O to one worker `QThread` with a request queue and result signals. Remove the nested event loops.
+- **Status: PARTLY FIXED** (phase 1, 2026-12-05).
+  - `NMDaemonCheckStatus::UpdateStatus()` no longer runs inside itself: a call made during a refresh sets a pending flag and runs once afterwards. Tested: two extra calls during a slow refresh were merged into one follow-up run.
+  - `AsyncSendRequest` no longer calls `processEvents()` and no longer writes `lastJsonReceived`.
+  - `isConnected` is atomic, and connect/disconnect/reset are serialized by a mutex.
+  - Still open: the nested event loops themselves, and ignoring tray actions while a connect is running (phase 4, W7); the long-term worker thread (phase 5).
 
 ### C4. `UpdateStatusWifi` reads the shared `lastJsonReceived` instead of the request's own reply
 - `nmdaemoncheckstatus.cpp:97, 122, 134`. `IsDhcp4Enabled` (`nmdaemonclient.cpp:858`) and `GetRouteDefault4` (`:1087, :1102`) do the same.
 - Because of C3, `lastJsonReceived` may hold the reply to a different request, so wrong data ends up in the status.
 - **Fix:** use the returned `ret_object` everywhere.
+- **Status: FIXED** (phase 1, 2026-12-05). All six places use the request's own reply.
 
 ### C5. Racy lock acquisition
 - `nmdaemonclient.cpp:97-101` checks `if (writeSocket.available() > 0)` and then calls a separate, blocking `acquire()`. Two threads can both pass the check.
 - The release at `:162` (`if (available() == 0) release()`) is also a check followed by an action.
 - **Fix:** use `writeSocket.tryAcquire(1, timeout)` and release unconditionally exactly once per successful acquire (RAII guard).
+- **Status: FIXED** (phase 1, 2026-12-05).
+  - `tryAcquire(1, LOCK_WAIT_MSEC)` (100 s, longer than the longest read timeout), with a `QSemaphoreReleaser`. The lock is released exactly once on every path, exceptions included.
+  - The stray release in `slotDataReceived` (old, unused read path) is removed.
+  - The connection is opened only while holding the lock.
+  - Requests of 8191 bytes or more are refused instead of being cut off (C1b).
 
 ### C6. Inconsistent argument order for `dataError(QString, QString)`
 - Emitted as `dataError(source, message)` (`nmdaemonclient.cpp:308, 338, 495, 541, 673, 920, 1068`).
 - Emitted as `dataError(message, source)` in `slotCheckDataResult` (`:822`, dead code path).
 - `NetworkTray::slotShowError(QString message, QString source)` (`NetworkTray.cpp:580`) receives them swapped. The box title shows the message and the body shows the source.
 - **Fix:** use one order everywhere: `(source, message)`, as `ethernetconfig::slotShowError` already expects.
+- **Status: FIXED** (phase 1, 2026-12-05). `slotCheckDataResult` emits `(source, message)`, and `NetworkTray::slotShowError` takes `(source, message)`.
 
 ---
 
@@ -124,6 +141,14 @@ Each problem has an ID (C = communication, S = status/icon, W = Wi-Fi connect, N
   - Match on `action->data().toString()`; the SSID is already stored there.
   - Merge entries by SSID and keep the strongest signal.
   - Call `deleteLater()` on removed entries.
+- Confirmed with the real nmdaemon (2026-12-05): `ppp-rrr` and `fbx-VRWO6LSP4DT4NLB63FBVOKBUVFS` each appear twice in one scan, with different strengths.
+
+### S7. An empty BSSID from `WIFI_STATUS` makes a connected interface look disconnected
+- Found while testing phase 1 with the real nmdaemon (2026-12-05). In 1 of 4 full refreshes, `WIFI_STATUS` returned `{"BSSID":"","SSID":"ppp-rrr"}`. At the same time, `ifconfig wlan0` and `wpa_cli status` showed wlan0 connected to `ppp-rrr` (bssid `3a:07:16:e6:87:54`, `wpa_state=COMPLETED`), and `IF_LIST` reported `STATUS: ASSOCIATED`.
+- It was not reproduced by sending `WIFI_STATUS` alone, nor by sending it 0.4 s, 2 s or 5 s after an active `WIFI_SCAN`. The kernel reports no BSSID (`IEEE80211_IOC_BSSID` returns zeros) whenever the interface is temporarily out of its connected state, for example during a background scan by wpa_supplicant or the driver.
+- `GetLastIfWifiNetwork()` (`nmdaemoncheckstatus.cpp:165-167`) skips an interface whose BSSID is empty, so it returns "not connected". The tray then shows disconnected and the "no connection" icon until the next refresh, 1–3 minutes later.
+- **Fix (client, phase 2):** treat the interface as connected when `WIFI_STATUS` has a non-empty SSID and `IF_LIST` reports `ASSOCIATED`, even if the BSSID is empty. Take the signal strength from the strongest scan entry with the same SSID when the BSSID is missing or not in the scan.
+- **Possible nmdaemon follow-up:** `WIFI_STATUS` could fall back to wpa_supplicant's `STATUS` (`bssid=`) when the kernel returns a zero BSSID.
 
 ---
 

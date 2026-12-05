@@ -1,7 +1,8 @@
 #include "nmdaemoncheckstatus.h"
 
 NMDaemonCheckStatus::NMDaemonCheckStatus(int refresh_time, QString socket_path) : NMDaemonClient(socket_path, true),
-                                                              refreshTime(refresh_time), isMonitoring(false)
+                                                              refreshTime(refresh_time), isMonitoring(false),
+                                                              updateInProgress(false), updatePending(false)
 {
     spy = nullptr;
     timerMonitoring = new QTimer(this);
@@ -94,7 +95,7 @@ bool NMDaemonCheckStatus::UpdateStatusWifi()
         timerMonitoring->start();
         return false;
     }
-    json_value = lastJsonReceived.value("DATA");
+    json_value = ret_object.value("DATA");
     json_object = json_value.toObject();
     json_value = json_object.value("INTERFACES");
     json_array = json_value.toArray();
@@ -119,7 +120,7 @@ bool NMDaemonCheckStatus::UpdateStatusWifi()
         ret_object = AsyncSendCommandGetResult(req_string, "UpdateStatusWifi-scan");
         if(ret_object.empty())
             continue;
-        json_value = lastJsonReceived.value("DATA");
+        json_value = ret_object.value("DATA");
         json_object = json_value.toObject();
         lastWifiNetStatus.push_back(QPair<QString,QJsonObject>(s, json_object));
         updated = true;
@@ -131,7 +132,7 @@ bool NMDaemonCheckStatus::UpdateStatusWifi()
         ret_object = AsyncSendCommandGetResult(req_string, "UpdateStatusWifi-status");
         if(ret_object.empty())
             continue;
-        json_value = lastJsonReceived.value("DATA");
+        json_value = ret_object.value("DATA");
         json_object = json_value.toObject();
         lastWifiIfStatus.push_back(QPair<QString,QJsonObject>(s,json_object));
         updated = true;
@@ -144,9 +145,30 @@ bool NMDaemonCheckStatus::UpdateStatusWifi()
 
 void NMDaemonCheckStatus::UpdateStatus()
 {
-    UpdateStatusInterfaces();
-    UpdateStatusJails();
-    UpdateStatusWifi();
+    // C3 guard: while the requests below wait for replies, the nested event
+    // loop may call UpdateStatus() again (timer, menu aboutToShow, actions).
+    // Running it nested would clear and refill the saved status under the
+    // outer run. Remember the call instead and run it once afterwards.
+    if(updateInProgress)
+    {
+        qDebug() << "UpdateStatus: refresh already in progress, scheduled to run after it";
+        updatePending = true;
+        return;
+    }
+    updateInProgress = true;
+    {
+        // Clears the flag on every exit path, exceptions included
+        struct InProgressReset { bool& flag; ~InProgressReset() { flag = false; } } reset_guard{updateInProgress};
+        UpdateStatusInterfaces();
+        UpdateStatusJails();
+        UpdateStatusWifi();
+    }
+    if(updatePending)
+    {
+        updatePending = false;
+        // From the event loop, not recursively from here
+        QTimer::singleShot(0, this, &NMDaemonCheckStatus::UpdateStatus);
+    }
 }
 
 QPair<QString,int> NMDaemonCheckStatus::GetLastIfWifiNetwork(QString ifname) const

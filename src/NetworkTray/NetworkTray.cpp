@@ -577,7 +577,7 @@ void NetworkTray::slotShowIfStatus()
     QMessageBox::information(this, IfName+" "+tr("Status"), status);
 }
 
-void NetworkTray::slotShowError(QString message, QString source)
+void NetworkTray::slotShowError(QString source, QString message)  // C6: same order as NMDaemonClient::dataError(source, message)
 {
     QMessageBox::critical(this, "Error from "+source, message);
 }
