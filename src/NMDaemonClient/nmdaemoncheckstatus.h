@@ -100,7 +100,10 @@ public:
     QVector<QPair<QString,QJsonObject>> getLastWifiNetStatus() const { return lastWifiNetStatus; }
     QVector<QPair<QString,QJsonObject>> getLastWifiIfStatus() const { return lastWifiIfStatus; }
     QPair<QString,int> GetLastIfWifiNetwork(QString ifname) const;  // <SSID,power>
+    // <SSID, signal %> of joinable networks (M10: no hidden, no non-ESS entries)
     QVector<QPair<QString,int>> GetLastNetsWifiPower(QString) const;
+    // W6: security type (OPEN/WEP/WPA-PSK/WPA2-PSK) from the last scan; empty = unknown
+    QString GetLastWifiNetworkSecurity(QString ifname, QString ssid) const;
     QVector<WifiNetworkDetails> GetLastNetsWifiDetails(QString) const;
     QString GetLastIfStatusString(QString) const;
     QPair<QString,QString> getIfMedia(QString) const;   // Status, Media

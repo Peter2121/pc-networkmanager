@@ -392,17 +392,55 @@ QVector<QPair<QString,int>> NMDaemonCheckStatus::GetLastNetsWifiPower(QString if
             json_array = netst.second.value("NETWORKS").toArray();
             foreach(const auto &net, json_array)
             {
+                // M10: only networks a station can join by name. Hidden
+                // networks (empty SSID) used to be listed under their BSSID,
+                // which the connect code then took for an SSID. Entries that
+                // are not an access point (no 'E' = ESS in CAPS - e.g. the
+                // Freebox mesh links, [MESH] in wpa_supplicant) are left out
+                // too. Unknown CAPS: kept.
                 net_status.first = net.toObject().value("SSID").toString();
                 if(net_status.first.isEmpty())
-                    net_status.first = net.toObject().value("BSSID").toString();
+                    continue;
+                const QString caps = net.toObject().value("CAPS").toString();
+                if(!caps.isEmpty() && !caps.contains('E'))
+                    continue;
                 net_status.second = GetSignalPercent(net.toObject());   // S5
-                //if(net_status.second>5) {
                 nets_power.append(net_status);
-                //}
             }
         }
     }
     return nets_power;
+}
+
+QString NMDaemonCheckStatus::GetLastWifiNetworkSecurity(QString ifname, QString ssid) const
+{
+    // W6: security type of a network from the last scan, from the strongest
+    // entry with CAPS and IES. Unlike GetLastNetsWifiDetails() there is no
+    // "> 5 %" filter, so RSSI-0 entries are found too. Empty: unknown.
+    QString security;
+    int best_power = -1;
+    foreach(const auto &netst, lastWifiNetStatus)
+    {
+        if(netst.first != ifname)
+            continue;
+        foreach(const auto &v, netst.second.value("NETWORKS").toArray())
+        {
+            const QJsonObject net = v.toObject();
+            if(net.value("SSID").toString() != ssid)
+                continue;
+            const QString caps = net.value("CAPS").toString();
+            const QString ies = net.value("IES").toString();
+            if(caps.isEmpty())
+                continue;
+            const int power = GetSignalPercent(net);
+            if(power > best_power)
+            {
+                best_power = power;
+                security = GetWifiNetworkSecurity(caps, ies);
+            }
+        }
+    }
+    return (security == WIFI_SECURITY_ERROR) ? QString() : security;
 }
 
 QVector<WifiNetworkDetails> NMDaemonCheckStatus::GetLastNetsWifiDetails(QString ifname) const

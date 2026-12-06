@@ -208,6 +208,27 @@ Goal: the saved status is always complete and consistent; there is exactly one "
   - **Menu open:** the menu appears at once; the refresh (plus an active scan if the last one is over 60 s old) runs right after and updates the open menu. This replaces the menu-open part of the scan-policy change above (no `StopMonitoring` / `StartMonitoring(false)` there any more).
   - **Tested:** offscreen build of the tray (`QT_QPA_PLATFORM=offscreen`) against a fake nmdaemon, covering connected, AP not in the scan, disconnected, disabled, network gone or re-sorted, and wired with the cable plugged/unplugged. Not yet tested on the real desktop.
   - **New findings:** M9 (no tray when started before nmdaemon) and M10 (hidden networks listed by BSSID), both open.
+- **Phase 4: DONE (2026-12-06).** W1–W8, M6, M10, X1 (rest), the rest of S3, and the client part of N4 fixed. M8 is not fixable in the client (nmdaemon reports no AKM suites).
+  - **Design change vs. the plan:** instead of connecting the result signals once (W2) and adding the interface name to them (W8), the tray now uses synchronous client calls that return the result. The signals stay for wificonfig.
+    - `NMDaemonClient::ConnectWifiNetworkGetResult()`
+    - `NMDaemonClient::AddNetworkGetId()`
+    - `NMDaemonClient::GetWpaNetworkList()`
+    - `NMDaemonCheckStatus::GetLastWifiNetworkSecurity()`
+
+    This removes the whole class of signal-wiring problems (pile-up, wrong slot signature, cross-tray results) instead of patching each.
+  - **Connect flow** (`NetworkTray.cpp`):
+    - `slotConnect`: fresh configured-network list, then either connect by id, or add (OPEN without a key) and connect by the new id.
+    - `connectToNetwork`: on `TIMEOUT` for a secured network, ask for the key once, `WPA_SETPSK` + `WPA_SAVE`, and retry.
+    - `reportConnectResult`: a message for every failure.
+    - `begin/endWifiOperation` with a scope guard: monitoring always restarts.
+    - `connectInProgress`: one operation at a time; no scan, reset or menu-open refresh during it.
+  - **Also:**
+    - `dataError` is shown once (`main.cpp`).
+    - Hidden and mesh/ad-hoc networks are left out of the menu.
+    - Unknown strength is shown as `(?)` and sorted last.
+    - wificonfig's "Cannot connect" message shows the network id and the reason.
+  - **Tested:** offscreen tray against a fake nmdaemon. A helper answers the modal dialogs (types a key, or closes the dialog with the window button) and records message texts. 11 scenarios; see `PROBLEMS.md` W1. Not yet tested on the real desktop.
+  - **Known limitation:** while `WPA_CONNECT` runs (up to about 60 s when the connection fails), the tray shows no "connecting…" state; it only stops reacting to further clicks.
 
 ## Housekeeping
 - After each phase, mark the fixed IDs in `PROBLEMS.md`.

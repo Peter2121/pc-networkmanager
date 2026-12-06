@@ -1203,9 +1203,12 @@ void wificonfigwidgetbase::SlotConnectSuccess(int)
     SlotStartRefreshSSIDList();
 }
 
-void wificonfigwidgetbase::SlotConnectError(int netid, QString)
+void wificonfigwidgetbase::SlotConnectError(int netid, QString result)
 {
-    QMessageBox::information(this, QString("ERROR"), QString("Cannot connect to network ") + QString(netid));
+    // X1: QString(netid) made a one-character string from the int; the
+    // result (TIMEOUT, NETID MISMATCH, ...) is meaningful since nmdaemon D4c
+    QMessageBox::information(this, QString("ERROR"),
+                             QString("Cannot connect to network %1 (%2)").arg(netid).arg(result));
 }
 
 void wificonfigwidgetbase::slotShowError(QString source, QString message)

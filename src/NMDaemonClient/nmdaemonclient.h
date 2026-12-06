@@ -120,7 +120,8 @@ protected:
     std::function<void()> callbackFunctionError;
     //void CbWifiConnectSsid(QString, QString);
     //void CbWifiConnectNetid(QString, int);
-    bool CheckConnectSuccess(QJsonObject, QString, int);
+    // WPA_SAVE without the dataSuccess/dataError signals of SaveConfig()
+    bool SaveConfigQuiet(QString);
     //void cbWifiNetEnable(QString, QString);
     //void cbWifiNetAdd(QString, QString);
     void cbSendSuccessWifiNetEnable(QString ssid) { emit successWifiNetEnable(ssid); }
@@ -151,6 +152,8 @@ public:
     static inline const QString WIFI_SECURITY_WEP = "WEP";
     static inline const QString WIFI_SECURITY_WPA_PSK = "WPA-PSK";
     static inline const QString WIFI_SECURITY_WPA2_PSK = "WPA2-PSK";
+    // ConnectWifiNetworkGetResult(): nmdaemon could not be asked at all
+    static inline const QString WIFI_CONNECT_TRANSPORT_ERROR = "TRANSPORT ERROR";
 
     NMDaemonClient();
     NMDaemonClient(bool);
@@ -160,6 +163,14 @@ public:
     QString GetLastError();
     bool ConnectWifiNetwork(QString, QString);
     bool ConnectWifiNetwork(QString, int);
+    // W1: WPA_CONNECT with the result interpreted (see nmdaemonclient.cpp):
+    // (ifname, ssid, netid or -1, &DATA) -> SUCCESS / TIMEOUT / NETID MISMATCH / ... / WIFI_CONNECT_TRANSPORT_ERROR
+    QString ConnectWifiNetworkGetResult(QString, QString, int, QJsonObject* = nullptr);
+    // W5/W6: WPA_ADD + WPA_SAVE, returns the new network id or -1
+    // (ifname, ssid, psk, security: OPEN/WEP/WPA-PSK/WPA2-PSK or empty = detect)
+    int AddNetworkGetId(QString, QString, QString, QString);
+    // W5: configured networks (WPA_LIST), read now; *ok = false on failure
+    QVector<QJsonObject> GetWpaNetworkList(QString, bool* = nullptr);
     //bool UpdatePsk(QString, QString, QString, bool);
     bool UpdatePskAndSave(QString, QString, QString, bool);
     //bool UpdatePsk(QString, int, QString, bool);

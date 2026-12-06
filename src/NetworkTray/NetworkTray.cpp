@@ -30,7 +30,7 @@ QString username;
 
 extern bool PICOSESSION;
 
-NetworkTray::NetworkTray(NMDaemonCheckStatus* nmds) : QDialog(), dialogNetKey(nullptr)
+NetworkTray::NetworkTray(NMDaemonCheckStatus* nmds) : QDialog()
 {
      nmdStatus = nmds;
      QuitAction = nullptr;
@@ -44,7 +44,7 @@ NetworkTray::NetworkTray(NMDaemonCheckStatus* nmds) : QDialog(), dialogNetKey(nu
      TrayIconMenu = nullptr;
      DEVICE = nullptr;
      LastWifiPower = 0;
-     numWifiConnectRetries = 0;
+     connectInProgress = false;
      IsWireless = false;
      for(short i=0; i<NUM_SEPARATORS; i++)
      {
@@ -58,7 +58,6 @@ NetworkTray::NetworkTray(NMDaemonCheckStatus* nmds) : QDialog(), dialogNetKey(nu
      runCommandProc = nullptr;
      getIfProc = nullptr;
      trayActionGroup = nullptr;
-     WPAConfiguredNetworks = nullptr;
      qRegisterMetaType<QSharedPointer<QVector<QJsonObject>>>();
 }
 
@@ -108,12 +107,6 @@ void NetworkTray::slotSave()
     nmdStatus->SaveConfig(IfName);
 }
 
-void NetworkTray::slotFinishRefreshSSIDList(QSharedPointer<QVector<QJsonObject>> wpa_networks)
-{
-    qDebug() << "slotFinishRefreshSSIDList: " << (*wpa_networks).length() << " networks";
-    WPAConfiguredNetworks = wpa_networks;
-}
-
 void NetworkTray::programInit(QString device)
 {
     //Setup all the null pointers to start with
@@ -126,8 +119,6 @@ void NetworkTray::programInit(QString device)
     // Icons: from the icon theme if it has them, else our own (resources)
     loadIcons();
     TrayIcon = new QSystemTrayIcon(this);
-
-    bool is_disconnected = false;
 
     for(short i=0; i<NUM_SEPARATORS; i++)
     {
@@ -146,21 +137,12 @@ void NetworkTray::programInit(QString device)
     auto if_status = nmdStatus->getIfMedia(device);
     auto is_up_and_running = nmdStatus->isUpAndRunning(device);
     qDebug() << "Interface status: " << if_status.first << " " << if_status.second << " UP? " << is_up_and_running;
-    if(if_status.first == "NO_CARRIER")
-    {
-        is_disconnected = true;
-    }
 
+    // W5/S3: the configured networks are no longer loaded here (once, and
+    // only if the wlan was associated at start-up); slotConnect reads them
+    // when a network is clicked
     if(device.startsWith(IF_WIFI_PREFIX))
-    {
         IsWireless = true;
-        //connect(nmdStatus, SIGNAL( UpdatedWpaNetworkList(QSharedPointer<QVector<QJsonObject>>) ), this, SLOT( slotFinishRefreshSSIDList(QSharedPointer<QVector<QJsonObject>>) ), Qt::QueuedConnection );
-        connect(nmdStatus, &NMDaemonCheckStatus::UpdatedWpaNetworkList, this, &NetworkTray::slotFinishRefreshSSIDList, Qt::QueuedConnection);
-        if(!is_disconnected)
-        {
-            nmdStatus->UpdateWpaNetworkList(IfName, false);
-        }
-    }
 
     if(IsWireless)
     {
@@ -204,7 +186,7 @@ void NetworkTray::programInit(QString device)
     // S1: one notification per complete refresh (wifiIfListUpdated and
     // wifiIfStatusUpdated were connected here, but are never emitted)
     connect(nmdStatus, &NMDaemonCheckStatus::statusUpdated, this, &NetworkTray::UpdateStatus);
-    connect(nmdStatus, &NMDaemonCheckStatus::dataError, this, &NetworkTray::slotShowError);
+    // W8: dataError is shown once, by main.cpp - every tray used to show its own copy
     connect(TrayIconMenu, &QMenu::aboutToShow, this, &NetworkTray::setActiveScanTimeout);
     connect(TrayIconMenu, &QMenu::aboutToHide, this, &NetworkTray::setIdleScanTimeout);
     // Initial state, from the status main() fetched before creating the trays
@@ -235,169 +217,184 @@ QString NetworkTray::getWifiStatusLine(QPair<QString,int> wifi_status, bool conn
     return ret_status;
 }
 
+// ---------------------------------------------------------------------------
+// Wi-Fi connect flow (phase 4). Everything here is synchronous: the client
+// calls return the interpreted result, so the tray no longer depends on the
+// shared successWifiConnect/errorWifiConnect/successWifiNetAdd signals.
+// That removes the connections piling up on every attempt (W2), the
+// string-based connect to a non-existent slot (W4) and the results of one
+// tray reaching another tray (W8).
+// ---------------------------------------------------------------------------
+
+void NetworkTray::beginWifiOperation()
+{
+    connectInProgress = true;
+    nmdStatus->StopMonitoring();
+}
+
+void NetworkTray::endWifiOperation()
+{
+    // W7: called on every exit path (see the guards below) - monitoring
+    // always runs again, and the refresh shows where wlan0 ended up
+    connectInProgress = false;
+    nmdStatus->StartMonitoring();
+}
+
 void NetworkTray::slotConnect()
 {
-    if(numWifiConnectRetries>0)
+    // W3/C3: one connect operation at a time. The old retry counter that was
+    // meant to do this was never incremented.
+    if(connectInProgress)
+    {
+        qDebug() << "slotConnect: a connect operation is already in progress, ignored";
         return;
-    QString ssid = (((QAction*)sender())->data()).toString();
+    }
+    QAction* action = qobject_cast<QAction*>(sender());
+    const QString ssid = (action != nullptr) ? action->data().toString() : QString();
     qDebug() << "slotConnect " << ssid;
-    if(ssid.isEmpty()) {
-        qDebug() << "slotConnect: empty ssid received";
+    if(ssid.isEmpty())
+        return;
+
+    beginWifiOperation();
+    // A local class of a member function has the member function's access
+    struct OperationEnd { NetworkTray* tray; ~OperationEnd() { tray->endWifiOperation(); } } operation_end{this};
+
+    // W5/S3: the configured networks are read now. They used to be read once
+    // at start-up (and not at all if wlan was not associated then), so a
+    // network added later was added again on the next click.
+    bool ok = false;
+    const int netid = findConfiguredNetwork(ssid, &ok);
+    if(!ok)
+    {
+        QMessageBox::warning(this, tr("Wi-Fi"), tr("Cannot read the configured networks from wpa_supplicant."));
         return;
     }
-    if(WPAConfiguredNetworks == nullptr) {
-        qDebug() << "slotConnect: No configured networks";
+    if(netid >= 0)
+    {
+        connectToNetwork(ssid, netid);
         return;
     }
-    if(isNetworkConfigured(ssid)) {
-        numWifiConnectRetries = 0;
-        connectWifiNetwork(ssid);
-    } else {
-        qDebug() << "slotConnect: Add network...";
-        dialogNetKey.reset(new netKey());
-        dialogNetKey->setSSID(ssid);
-        dialogNetKey->showKeyType(true);
-        connect(dialogNetKey.data(), &netKey::saved, this, &NetworkTray::slotAddNetworkAndConnect);
-        connect(dialogNetKey.data(), &netKey::cancel, nmdStatus, &NMDaemonCheckStatus::SlotStartMonitoring);
-        dialogNetKey->exec();
+
+    // Not configured yet: add it, then connect
+    const QString security = nmdStatus->GetLastWifiNetworkSecurity(IfName, ssid);
+    QString key;
+    // W6: an open network needs no key (it used to get the key dialog, which
+    // refused an empty key, so open networks could not be added at all)
+    if(security != NMDaemonClient::WIFI_SECURITY_OPEN)
+    {
+        if(!askNetworkKey(ssid, tr("Network key for %1").arg(ssid), &key))
+            return;     // cancelled or closed
     }
+    const int new_netid = nmdStatus->AddNetworkGetId(IfName, ssid, key, security);
+    if(new_netid < 0)
+    {
+        QMessageBox::warning(this, tr("Wi-Fi"), tr("Could not add the network %1.").arg(ssid));
+        return;
+    }
+    // W5: connect by the id WPA_ADD returned - by SSID, nmdaemon could pick an
+    // older duplicate of the same SSID
+    connectToNetwork(ssid, new_netid);
 }
 
-void NetworkTray::connectWifiNetwork(QString ssid)
+int NetworkTray::findConfiguredNetwork(const QString& ssid, bool* ok) const
 {
-    if(ssid.isEmpty()) {
-        qDebug() << "connectWifiNetwork: empty ssid";
-        return;
-    }
-    if(numWifiConnectRetries>WIFI_CONNECT_MAX_RETRIES)
+    // Network id of ssid in wpa_supplicant's configuration, -1 if not there.
+    // With duplicates, an enabled entry is preferred.
+    int found = -1;
+    for(const QJsonObject& net : nmdStatus->GetWpaNetworkList(IfName, ok))
     {
-        numWifiConnectRetries = 0;
-        return;
+        if(net.value("ssid").toString() != ssid)
+            continue;
+        bool id_ok = false;
+        const int id = net.value("network id").toString().toInt(&id_ok);
+        if(!id_ok)
+            continue;
+        if(!net.value("flags").toString().contains("DISABLED"))
+            return id;
+        if(found < 0)
+            found = id;
     }
-    if(numWifiConnectRetries>0)
-        qDebug() << "Retrying connect to ssid " << ssid << " for the " << numWifiConnectRetries << "nd time";
-    nmdStatus->StopMonitoring();
-    connect(nmdStatus, SIGNAL(successWifiConnect(QString)), this, SLOT(slotWifiConnectSuccess(QString)));
-    connect(nmdStatus, SIGNAL(errorWifiConnect(QString, QString)), this, SLOT(slotWifiConnectError(QString, QString)));
-    // W7 (minimal part, moved forward to phase 2): on a transport error no
-    // success/error signal is emitted, so nobody restarted monitoring. Since
-    // phase 2 the status updates no longer restart the timer by themselves, so
-    // this has to be explicit. StartMonitoring() does nothing if it already runs.
-    if(!nmdStatus->ConnectWifiNetwork(IfName, ssid))
-        nmdStatus->StartMonitoring();
+    return found;
 }
 
-void NetworkTray::slotWifiConnectError(QString ssid, QString result)
+bool NetworkTray::isSecuredNetwork(const QString& ssid) const
 {
-    if(result.toStdString() == JSON_DATA_ERR_NOT_AVAILABLE)
+    // Unknown security (not in the last scan): assume secured
+    return nmdStatus->GetLastWifiNetworkSecurity(IfName, ssid) != NMDaemonClient::WIFI_SECURITY_OPEN;
+}
+
+bool NetworkTray::askNetworkKey(const QString& ssid, const QString& title, QString* key)
+{
+    // W2/W4/M6: a dialog per question, its signal connected once with a
+    // function pointer, and the answer read after exec() returns - so closing
+    // the window with the window button simply counts as cancel (it used to
+    // emit neither saved() nor cancel(), and monitoring stayed stopped).
+    netKey dialog;
+    dialog.setWindowTitle(title);
+    dialog.setSSID(ssid);
+    // nmdaemon doesn't support hex keys; the key is a passphrase
+    dialog.showKeyType(false);
+    bool saved = false;
+    connect(&dialog, &netKey::saved, this, [&](QString entered_key, QString, bool, QString) {
+        *key = entered_key;
+        saved = true;
+    });
+    dialog.exec();
+    return saved && !key->isEmpty();
+}
+
+void NetworkTray::connectToNetwork(const QString& ssid, int netid)
+{
+    QJsonObject data;
+    QString result = nmdStatus->ConnectWifiNetworkGetResult(IfName, ssid, netid, &data);
+
+    // W1: TIMEOUT = wpa_state never reached COMPLETED - most often a wrong key
+    // (or the network is out of range). For a secured network, offer once to
+    // enter the key again. A plain ERROR no longer opens the key dialog: it
+    // means the request could not even be attempted.
+    if( ( (result == QString::fromStdString(JSON_DATA_ERR_TIMEOUT)) ||
+          (result == QString::fromStdString(JSON_DATA_ERR_AUTH_FAILED)) ) &&
+        isSecuredNetwork(ssid) )
     {
-        // TODO: Add translations
-        QMessageBox::information(this, QString(JSON_DATA_ERR_NOT_AVAILABLE.c_str()), "The requested network " + ssid + " is not available");
-        nmdStatus->StartMonitoring();
+        QString key;
+        if(!askNetworkKey(ssid, tr("Could not connect - enter the key for %1 again").arg(ssid), &key))
+            return;     // the user cancelled: nothing more to report
+        if(!nmdStatus->UpdatePskAndSave(IfName, netid, key, false))
+        {
+            QMessageBox::warning(this, tr("Wi-Fi"), tr("Could not save the new key for %1.").arg(ssid));
+            return;
+        }
+        result = nmdStatus->ConnectWifiNetworkGetResult(IfName, ssid, netid, &data);
     }
-    else if( (result.toStdString() == JSON_PARAM_ERR) ||
-             (result.toStdString() == JSON_DATA_ERR_AUTH_FAILED) )
+    reportConnectResult(ssid, result, data);
+}
+
+void NetworkTray::reportConnectResult(const QString& ssid, const QString& result, const QJsonObject& data)
+{
+    // W1/N4: tell the user what happened (failures used to be written only to
+    // the debug log). Success needs no message - the tray shows the network.
+    if(result == QString::fromStdString(JSON_PARAM_SUCC))
+        return;
+    QString message;
+    if(result == QString::fromStdString(JSON_DATA_ERR_NETID_MISMATCH))
     {
-        dialogNetKey.reset(new netKey());
-        //Insert the SSID into the dialog
-        dialogNetKey->setSSID(ssid);
-        dialogNetKey->showKeyType(true);
-        connect(dialogNetKey.data(), SIGNAL( saved(QString,QString,bool,QString) ), this, SLOT( slotUpdatePskAndConnect(QString,QString,bool,QString) ) );
-        connect(dialogNetKey.data(), SIGNAL( cancel() ), nmdStatus, SLOT( SlotStartMonitoring() ) );
-        //Activate the dialog
-        dialogNetKey->exec();
-        // M6 (minimal): closing the dialog with the window button emits
-        // neither saved() nor cancel(); make sure monitoring runs again
-        nmdStatus->StartMonitoring();
+        const QString other = data.value("ssid").toString();
+        message = tr("Could not connect to %1.").arg(ssid);
+        if(!other.isEmpty())
+            message += "\n" + tr("%1 is connected to %2 instead.").arg(IfName, other);
     }
-    else if( result.toStdString() == JSON_PARAM_NOTFOUND )
-    {
-        dialogNetKey.reset(new netKey());
-        //Insert the SSID into the dialog
-        dialogNetKey->setSSID(ssid);
-        dialogNetKey->showKeyType(true);
-        connect(dialogNetKey.data(), SIGNAL( saved(QString,QString,bool,QString) ), this, SLOT( slotAddNetworkAndConnect(QString,QString,bool,QString) ) );
-        connect(dialogNetKey.data(), SIGNAL( cancel() ), nmdStatus, SLOT( SlotStartMonitoring() ) );
-        //Activate the dialog
-        dialogNetKey->exec();
-        // M6 (minimal): see above
-        nmdStatus->StartMonitoring();
-    }
-    else if( result.toStdString() == JSON_DATA_ERR_DRV_REQ_FAILED )
-    {
-        nmdStatus->StartMonitoring();
-        QTimer::singleShot(WIFI_CONNECT_RETRY_MSEC, this, [=]() { connectWifiNetwork(ssid); } );
-    }
+    else if( (result == QString::fromStdString(JSON_DATA_ERR_TIMEOUT)) ||
+             (result == QString::fromStdString(JSON_DATA_ERR_AUTH_FAILED)) )
+        message = tr("Could not connect to %1: no connection within the time limit.\n"
+                     "The network may be out of range, or the key may be wrong.").arg(ssid);
+    else if(result == QString::fromStdString(JSON_DATA_ERR_NOT_AVAILABLE))
+        message = tr("The network %1 is not available.").arg(ssid);
+    else if(result == NMDaemonClient::WIFI_CONNECT_TRANSPORT_ERROR)
+        message = tr("Could not connect to %1: nmdaemon did not answer.\n%2")
+                  .arg(ssid, data.value(QString::fromStdString(JSON_PARAM_ERR)).toString());
     else
-    {
-        // W7 (minimal): any other result - nmdaemon's new TIMEOUT and NETID
-        // MISMATCH, BUSY, ... - used to leave monitoring stopped for good.
-        // Proper handling of these results is phase 4 (W1).
-        qDebug() << "slotWifiConnectError: connect to " << ssid << " failed with " << result;
-        nmdStatus->StartMonitoring();
-    }
-}
-
-void NetworkTray::slotWifiConnectSuccess(QString)
-{
-    disconnect(nmdStatus, SIGNAL(successWifiConnect(QString)), this, SLOT(slotWifiConnectSuccess(QString)));
-    nmdStatus->UpdateStatus();
-    // S4: just refreshed - start only the timer (was a second full refresh)
-    nmdStatus->StartMonitoring(false);
-}
-
-void NetworkTray::slotUpdatePskAndConnect(QString key, QString ssid, bool hexkey, QString security)
-{
-    if(ssid.isEmpty() || key.isEmpty()) {
-        qDebug() << "slotUpdatePskAndConnect: empty ssid or key";
-        return;
-    }
-    nmdStatus->StopMonitoring();
-    //if(nmdStatus->UpdatePsk(IfName, ssid, key, hexkey))
-    if(nmdStatus->UpdatePskAndSave(IfName, ssid, key, hexkey))
-    {
-        connectWifiNetwork(ssid);
-    }
-    else
-    {
-        qDebug() << "slotUpdatePskAndConnect: error updating PSK for network " << ssid;
-    }
-    nmdStatus->StartMonitoring();
-}
-
-void NetworkTray::slotAddNetworkAndConnect(QString key, QString ssid, bool hexkey)
-{
-    if(ssid.isEmpty() || key.isEmpty()) {
-        qDebug() << "slotAddNetworkAndConnect: empty ssid or key";
-        return;
-    }
-    nmdStatus->StopMonitoring();
-    connect(nmdStatus, &NMDaemonClient::successWifiNetAdd, this, &NetworkTray::slotWifiConnectNetwork);
-    connect(nmdStatus, &NMDaemonClient::errorWifiNetAdd, this, &NetworkTray::slotWifiAddError);
-    if(!nmdStatus->AddNetwork(IfName, ssid, key, hexkey))
-    {
-        qDebug() << "slotAddNetworkAndConnect: error adding network " << ssid;
-        nmdStatus->StartMonitoring();
-    }
-}
-
-void NetworkTray::slotWifiConnectNetwork(QString ssid, int netid)
-{
-    connectWifiNetwork(ssid);
-}
-
-void NetworkTray::slotWifiEnableError(QString ssid, QString result)
-{
-    qDebug() << "Error enabling network " << ssid;
-    QMessageBox::information(this, QString("ERROR"), QString("Cannot enable network ") + ssid);
-    nmdStatus->StartMonitoring();
-}
-
-void NetworkTray::slotWifiAddError(QString ssid, QString result)
-{
-    qDebug() << "Error adding network " << ssid;
-    QMessageBox::information(this, QString("ERROR"), QString("Cannot add network ") + ssid);
-    nmdStatus->StartMonitoring();
+        message = tr("Could not connect to %1 (%2).").arg(ssid, result);
+    QMessageBox::warning(this, tr("Wi-Fi"), message);
 }
 
 void NetworkTray::UpdateStatus()
@@ -531,7 +528,9 @@ void NetworkTray::UpdateNetworkList(const QString& connected_ssid)
             connect(action, &QAction::triggered, this, &NetworkTray::slotConnect);
             ConnectActions.append(action);
         }
-        action->setText(getWifiStatusLine(net, false));
+        // N4: strength unknown (RSSI 0 from the firmware scan, see N3) - marked
+        // "(?)" (and sorted last above) instead of looking like a normal entry
+        action->setText( (net.second > 0) ? getWifiStatusLine(net, false) : net.first + " (?)" );
         action->setIcon( (net.second > 0) ? getWifiIcon(net.second) : QIcon() );
         ordered.append(action);
     }
@@ -586,11 +585,6 @@ void NetworkTray::slotShowIfStatus()
     QMessageBox::information(this, IfName+" "+tr("Status"), status);
 }
 
-void NetworkTray::slotShowError(QString source, QString message)  // C6: same order as NMDaemonClient::dataError(source, message)
-{
-    QMessageBox::critical(this, "Error from "+source, message);
-}
-
 QIcon NetworkTray::getWifiIcon(int power)
 {
     if(power<25)
@@ -637,6 +631,9 @@ void  NetworkTray::openWlanConfigDlg() {
 }
 
 void NetworkTray::resetWpaSupplicant() {
+    // Not in the middle of a connect operation (its end restarts monitoring)
+    if(connectInProgress)
+        return;
     nmdStatus->StopMonitoring();
     nmdStatus->ResetWpa(IfName);
     nmdStatus->StartMonitoring();
@@ -647,6 +644,9 @@ void NetworkTray::scanWifi()
     // N2: explicit user request - always an active scan (the periodic refresh
     // mostly reads the cache while associated). Note: on an associated
     // interface wpa_supplicant may roam to another AP afterwards (N3).
+    // Not during a connect operation: the roam could undo it.
+    if(connectInProgress)
+        return;
     nmdStatus->ScanWifi(IfName);
 }
 
@@ -666,7 +666,14 @@ void NetworkTray::setActiveScanTimeout()
     // N2: opening the menu also counts as a user request for a fresh network
     // list - skipped if the last active scan is recent, so opening the menu
     // several times in a row doesn't scan (and possibly roam, N3) each time.
+    // Nothing of this while a connect operation runs (the menu can be opened
+    // during its nested event loop): monitoring is stopped on purpose, and a
+    // scan could make wpa_supplicant roam away from the network being joined.
+    if(connectInProgress)
+        return;
     QTimer::singleShot(0, this, [this]() {
+        if(connectInProgress)
+            return;
         nmdStatus->UpdateStatus();
         if(IsWireless)
             nmdStatus->ScanWifi(IfName, MENU_SCAN_MAX_AGE_MSEC);
@@ -715,18 +722,6 @@ void NetworkTray::loadIcons() {
 void NetworkTray::slotQuit() {
    // M4: quit the event loop normally; exit(0) skipped all destructors
    qApp->quit();
-}
-
-bool NetworkTray::isNetworkConfigured(QString ssid) {
-    auto networks = *WPAConfiguredNetworks;
-    foreach (const auto &net, networks)
-    {
-        QString configured_ssid = net.value(QString::fromStdString(JSON_PARAM_SSID).toLower()).toString();
-        if(ssid == configured_ssid) {
-            return true;
-        }
-    }
-    return false;
 }
 
 /*

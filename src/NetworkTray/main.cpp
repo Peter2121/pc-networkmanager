@@ -10,6 +10,7 @@
 #include <QLocale>
 #include <QTextCodec>
 #include <QSignalSpy>
+#include <QMessageBox>
 
 #include <NetworkTray.h>
 #include <unistd.h>
@@ -96,6 +97,12 @@ int  main(int argc, char *argv[]) {
    QTextCodec::setCodecForLocale( QTextCodec::codecForName("UTF-8") ); //Force Utf-8 compliance
    QApplication::setQuitOnLastWindowClosed(false);
    NetworkTray *tray = nullptr;
+
+   // W8: errors of the shared nmdaemon client are shown once, here. Every tray
+   // used to connect its own handler, so each error box came once per tray.
+   QObject::connect(nmd_status, &NMDaemonClient::dataError, &a, [](QString source, QString message) {
+       QMessageBox::critical(nullptr, QObject::tr("Error from %1").arg(source), message);
+   });
 
    for(auto d : devs)
    {

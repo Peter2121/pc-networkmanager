@@ -28,8 +28,6 @@ class NetworkTray : public QDialog {
 
 private:
     static inline const QString IF_WIFI_PREFIX = "wlan";
-    static constexpr short WIFI_CONNECT_MAX_RETRIES = 5;
-    static constexpr short WIFI_CONNECT_RETRY_MSEC = 3000;
     static constexpr int IDLE_REFRESH_TIME_MSEC = 180000;
     static constexpr int ACTIVE_REFRESH_TIME_MSEC = 60000;
     // N2: opening the menu starts an active scan only if the last one is older
@@ -54,16 +52,7 @@ private slots:
    void slotSave();
    //void slotGetNetKey(QAction* act);
    void slotConnect();
-   void slotUpdatePskAndConnect(QString key, QString SSID, bool hexkey, QString security);
-   void slotAddNetworkAndConnect(QString key, QString ssid, bool hexkey);
    void slotShowIfStatus();
-   void slotShowError(QString source, QString message);
-   void slotWifiConnectError(QString, QString);
-   void slotWifiConnectSuccess(QString);
-   void slotWifiEnableError(QString, QString);
-   void slotWifiAddError(QString, QString);
-   void slotWifiConnectNetwork(QString, int);
-   void slotFinishRefreshSSIDList(QSharedPointer<QVector<QJsonObject>>);
 
 protected:
    static constexpr short NUM_SEPARATORS = 3;
@@ -102,9 +91,17 @@ private:
    bool IsWireless;
    QString LastWifiNetwork;
    int LastWifiPower;
-   int numWifiConnectRetries;
+   // W3/C3: one connect operation at a time (replaces the retry counter)
+   bool connectInProgress;
    void loadIcons();
-   void connectWifiNetwork(QString);
+   // Wi-Fi connect flow (phase 4, see NetworkTray.cpp)
+   void beginWifiOperation();
+   void endWifiOperation();
+   int findConfiguredNetwork(const QString&, bool*) const;
+   bool isSecuredNetwork(const QString&) const;
+   bool askNetworkKey(const QString& ssid, const QString& title, QString* key);
+   void connectToNetwork(const QString& ssid, int netid);
+   void reportConnectResult(const QString& ssid, const QString& result, const QJsonObject& data);
    QFileSystemWatcher *fileWatcherClosed;
    void setTrayIcon();
    QIcon getWifiIcon(int power);
@@ -114,11 +111,8 @@ private:
    void UpdateNetworkList(const QString&);  // arg: connected SSID, left out of the list
    QString getIPv4Address() const;
    QString getWifiStatusLine(QPair<QString,int>, bool);
-   bool isNetworkConfigured(QString);
    QString ifconfigOutput;
    QProcess *runCommandProc;
    QProcess *getIfProc;
    QActionGroup *trayActionGroup;
-   QSharedPointer<QVector<QJsonObject>> WPAConfiguredNetworks;
-   QScopedPointer<netKey> dialogNetKey;
 };

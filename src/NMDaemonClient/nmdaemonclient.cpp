@@ -334,86 +334,171 @@ void NMDaemonClient::readData()
     }
 }
 
-bool NMDaemonClient::ConnectWifiNetwork(QString ifname, int netid)
+QString NMDaemonClient::ConnectWifiNetworkGetResult(QString ifname, QString ssid, int netid, QJsonObject* data)
+// W1: one WPA_CONNECT, with its result interpreted. Connects by network id if
+// netid >= 0, else by SSID; ssid should be given in both cases (used to
+// recognize a NETID MISMATCH that still joined the requested SSID).
+// Returns JSON_PARAM_SUCC or the failure reason: nmdaemon's RESULT (TIMEOUT,
+// NETID MISMATCH, ERROR, NOT AVAILABLE, ...) or WIFI_CONNECT_TRANSPORT_ERROR
+// when nmdaemon could not be asked at all. *data receives nmdaemon's DATA (the
+// wpa_supplicant status after the attempt), or {"ERROR": <message>} on a
+// transport error.
+// Synchronous like every request here (nested event loop). Also emits the
+// old successWifiConnect / errorWifiConnect signals, now from the calling
+// thread, for their existing users (wificonfig).
 {
-    QString req_string1;
-    QJsonObject req_object1;
-    req_string1 = QString::asprintf(CMD_CONNECT_WIFI_NET_ID.c_str(), ifname.toStdString().c_str(), netid);
-    req_object1 = QJsonDocument::fromJson(req_string1.toUtf8()).object();
-    qDebug() << "ConnectWifiNetwork: " << req_string1;
-    QString source1 = "ConnectWifiNetwork";
-    lastJsonReceived = QJsonObject();
-    auto step1 = std::make_shared<AsynStep<QJsonObject>>
+    QJsonObject req_data;
+    req_data[QString::fromStdString(JSON_PARAM_IF_NAME)] = ifname;
+    if(netid >= 0)
+        req_data[QString::fromStdString(JSON_PARAM_NETID)] = netid;
+    else
+        req_data[QString::fromStdString(JSON_PARAM_SSID)] = ssid;
+    // Built as JSON, not with asprintf: an SSID with quotes or backslashes
+    // used to produce invalid JSON
+    QJsonObject req_object;
+    req_object[QString::fromStdString(JSON_PARAM_SCOPE)] = "WPA";
+    req_object[QString::fromStdString(JSON_PARAM_CMD)] = "WPA_CONNECT";
+    req_object[QString::fromStdString(JSON_PARAM_DATA)] = req_data;
+    qDebug() << "ConnectWifiNetworkGetResult: " << ifname << " ssid " << ssid << " netid " << netid;
+
+    QString result;
+    QJsonObject reply_data;
+    auto step = std::make_shared<AsynStep<QJsonObject>>
         (
-            [&](){ return AsyncSendRequest(req_object1); },
-            [&](QJsonObject jobj){ return CheckConnectSuccess(jobj, "", netid); },
-            source1.toStdString(),
+            [&](){ return AsyncSendRequest(req_object); },
+            [](QJsonObject){ return true; },    // interpreted below, on this thread
+            std::string("ConnectWifiNetwork"),
             [](){ QCoreApplication::processEvents(); },
             200
-            );
-    std::unique_ptr<AsynWf> wf1 = std::make_unique<AsynWf>();
-    wf1->AddStep(step1);
+        );
     try
     {
-        wf1->Run();
-        return true;
+        step->Run();
+        const QJsonObject reply = step->GetData();
+        result = reply.value(QString::fromStdString(JSON_PARAM_RESULT)).toString();
+        reply_data = reply.value(QString::fromStdString(JSON_PARAM_DATA)).toObject();
+        if(result.isEmpty())
+            result = QString::fromStdString(JSON_PARAM_ERR);
+        // nmdaemon D4c: COMPLETED, but on another network id. If that network
+        // has the requested SSID (duplicate entries in wpa_supplicant), the
+        // user got what they asked for.
+        if( (result == QString::fromStdString(JSON_DATA_ERR_NETID_MISMATCH)) && !ssid.isEmpty() &&
+            (reply_data.value("ssid").toString() == ssid) )
+        {
+            qDebug() << "ConnectWifiNetworkGetResult: NETID MISMATCH, but connected to the requested SSID " << ssid << " - success";
+            result = QString::fromStdString(JSON_PARAM_SUCC);
+        }
     }
-    catch (AsynWfException we)
+    catch (AsynStepException& se)
     {
-        emit dataError("ConnectWifiNetwork", "Error:\n" + QString(we.what()));
-        return false;
+        result = WIFI_CONNECT_TRANSPORT_ERROR;
+        reply_data = QJsonObject{ { QString::fromStdString(JSON_PARAM_ERR), QString(se.what()) } };
     }
+    qDebug() << "ConnectWifiNetworkGetResult: result " << result;
+    if(data != nullptr)
+        *data = reply_data;
+
+    if(result == QString::fromStdString(JSON_PARAM_SUCC))
+    {
+        if(netid >= 0)
+            emit successWifiConnect(netid);
+        else
+            emit successWifiConnect(ssid);
+    }
+    else
+    {
+        if(netid >= 0)
+            emit errorWifiConnect(netid, result);
+        else
+            emit errorWifiConnect(ssid, result);
+    }
+    return result;
+}
+
+bool NMDaemonClient::ConnectWifiNetwork(QString ifname, int netid)
+{
+    QJsonObject data;
+    const QString result = ConnectWifiNetworkGetResult(ifname, QString(), netid, &data);
+    // A failed attempt is reported by errorWifiConnect; dataError only for
+    // "nmdaemon could not be asked" (it used to come on every failure too, so
+    // the user got two error boxes)
+    if(result == WIFI_CONNECT_TRANSPORT_ERROR)
+        emit dataError("ConnectWifiNetwork", "Error:\n" + data.value(QString::fromStdString(JSON_PARAM_ERR)).toString());
+    return result == QString::fromStdString(JSON_PARAM_SUCC);
 }
 
 bool NMDaemonClient::ConnectWifiNetwork(QString ifname, QString ssid)
 {
-    QString req_string1;
-    QJsonObject req_object1;
-    req_string1 = QString::asprintf(CMD_CONNECT_WIFI_NET_SSID.c_str(), ifname.toStdString().c_str(), ssid.toStdString().c_str());
-    req_object1 = QJsonDocument::fromJson(req_string1.toUtf8()).object();
-    QString source1 = "ConnectWifiNetwork";
-    lastJsonReceived = QJsonObject();
-    auto step1 = std::make_shared<AsynStep<QJsonObject>>
-        (
-            [&](){ return AsyncSendRequest(req_object1); },
-            [&](QJsonObject jobj){ return CheckConnectSuccess(jobj, ssid, -1); },
-            source1.toStdString(),
-            [](){ QCoreApplication::processEvents(); },
-            200
-        );
-    std::unique_ptr<AsynWf> wf1 = std::make_unique<AsynWf>();
-    wf1->AddStep(step1);
-    try
-    {
-        wf1->Run();
-        return true;
-    }
-    catch (AsynWfException we)
-    {
-        emit dataError("ConnectWifiNetwork", "Error:\n" + QString(we.what()));
-        return false;
-    }
+    QJsonObject data;
+    const QString result = ConnectWifiNetworkGetResult(ifname, ssid, -1, &data);
+    if(result == WIFI_CONNECT_TRANSPORT_ERROR)
+        emit dataError("ConnectWifiNetwork", "Error:\n" + data.value(QString::fromStdString(JSON_PARAM_ERR)).toString());
+    return result == QString::fromStdString(JSON_PARAM_SUCC);
 }
 
-bool NMDaemonClient::CheckConnectSuccess(QJsonObject result, QString ssid, int netid)
+int NMDaemonClient::AddNetworkGetId(QString ifname, QString ssid, QString psk, QString security)
+// W5/W6: WPA_ADD followed by WPA_SAVE. Returns the new network id, -1 on
+// failure. security: OPEN (psk not used), WEP, WPA-PSK, WPA2-PSK, or empty to
+// let nmdaemon detect it. Unlike AddNetwork(), it doesn't depend on queued
+// signals to deliver the network id.
 {
-    if(CheckSuccess(result))
+    QJsonObject req_data;
+    req_data[QString::fromStdString(JSON_PARAM_IF_NAME)] = ifname;
+    req_data[QString::fromStdString(JSON_PARAM_SSID)] = ssid;
+    if(security == WIFI_SECURITY_OPEN)
+        req_data[QString::fromStdString(JSON_PARAM_PROFILE)] = WIFI_SECURITY_OPEN;
+    else
     {
-        if(!ssid.isEmpty())
-            emit successWifiConnect(ssid);
-        else if(netid>=0)
-            emit successWifiConnect(netid);
-        return true;
+        req_data[QString::fromStdString(JSON_PARAM_PSK)] = psk;
+        if(!security.isEmpty() && (security != WIFI_SECURITY_ERROR))
+            req_data[QString::fromStdString(JSON_PARAM_PROFILE)] = security;
     }
-    // TODO: Check currently connected network to see if the connect request was finally succeeded
-    // req_string = QString::asprintf(CMD_WIFI_STATUS.c_str(), s.toStdString().c_str());
-    // .....
-    auto json_value = result.value(QString::fromStdString(JSON_PARAM_RESULT));
-    if(!ssid.isEmpty())
-        emit errorWifiConnect(ssid, json_value.toString());
-    else if(netid>=0)
-        emit errorWifiConnect(netid, json_value.toString());
-    return false;
+    QJsonObject req_object;
+    req_object[QString::fromStdString(JSON_PARAM_SCOPE)] = "WPA";
+    req_object[QString::fromStdString(JSON_PARAM_CMD)] = "WPA_ADD";
+    req_object[QString::fromStdString(JSON_PARAM_DATA)] = req_data;
+    const QJsonObject reply = AsyncSendCommandGetResult(QJsonDocument(req_object).toJson(QJsonDocument::Compact), "AddNetworkGetId");
+    if(reply.isEmpty())
+    {
+        qDebug() << "AddNetworkGetId: WPA_ADD failed for " << ssid;
+        return -1;
+    }
+    bool ok = false;
+    const int netid = reply.value(QString::fromStdString(JSON_PARAM_DATA)).toObject()
+                           .value(QString::fromStdString(JSON_PARAM_NETWORK)).toObject()
+                           .value("network id").toString().toInt(&ok);
+    if(!ok || (netid < 0))
+    {
+        qDebug() << "AddNetworkGetId: no network id in the WPA_ADD reply for " << ssid;
+        return -1;
+    }
+    if(!SaveConfigQuiet(ifname))
+        qDebug() << "AddNetworkGetId: network " << ssid << " added as " << netid << ", but WPA_SAVE failed";
+    return netid;
+}
+
+bool NMDaemonClient::SaveConfigQuiet(QString ifname)
+// WPA_SAVE without the dataSuccess/dataError signals of SaveConfig()
+{
+    QString req_string = QString::asprintf(CMD_WPA_SAVE.c_str(), ifname.toStdString().c_str());
+    return !AsyncSendCommandGetResult(req_string, "SaveConfigQuiet").isEmpty();
+}
+
+QVector<QJsonObject> NMDaemonClient::GetWpaNetworkList(QString ifname, bool* ok)
+// W5: the networks configured in wpa_supplicant (WPA_LIST, no details), read
+// now - instead of a copy taken once at start-up
+{
+    QVector<QJsonObject> networks;
+    const QJsonObject reply = AsyncGetWpaNetworkList(ifname, false);
+    if(ok != nullptr)
+        *ok = !reply.isEmpty();
+    for(const auto &v : reply.value(QString::fromStdString(JSON_PARAM_DATA)).toObject()
+                             .value(QString::fromStdString(JSON_PARAM_NETWORKS)).toArray())
+    {
+        if(v.isObject())
+            networks.push_back(v.toObject());
+    }
+    return networks;
 }
 
 QJsonObject NMDaemonClient::GetJsonForSsid(QString ssid)

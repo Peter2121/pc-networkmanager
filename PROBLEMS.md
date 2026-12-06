@@ -1,6 +1,6 @@
 # NetworkTray / NMDaemonClient: known problems
 
-Analysis date: 2026-12-03. Fixed so far: C1, C2, C4, C5, C6, S1, S2, S4, S5, S6, S7, N1, N2, M2, M3, M4, M5, M7; partly C3, S3, W7, M6; N3 mitigated; N4 open (see the **Status** line under each problem). The fix plan is in `FIX_PLAN.md`.
+Analysis date: 2026-12-03. Fixed so far: C1, C2, C4, C5, C6, S1–S7, N1, N2, W1–W8, M2–M7, M10; partly C3; N3 mitigated; N4 client side fixed (main causes in nmdaemon D10–D12); open: M1, M9; M8 needs nmdaemon (see the **Status** line under each problem). The fix plan is in `FIX_PLAN.md`.
 
 Symptoms reported:
 - Scan and connect commands show errors.
@@ -109,6 +109,7 @@ Each problem has an ID (C = communication, S = status/icon, W = Wi-Fi connect, N
 - **Status: PARTLY FIXED** (phase 2, 2026-12-05).
   - New `NMDaemonCheckStatus::isUp()`. `UpdateStatusWifi` and `ScanWifi` skip a disabled interface, and its network list is dropped. An enabled but unassociated interface gets its list (tested with the fake nmdaemon).
   - Still open: `NetworkTray::programInit` still skips `UpdateWpaNetworkList` when `NO_CARRIER` (phase 4, W5).
+- **Status: FIXED** (rest in phase 4, 2026-12-06): `programInit` no longer loads the configured networks. `slotConnect` reads them fresh on every click, whatever the media state (W5).
 
 ### S4. Every refresh is done twice
 - The pattern `StopMonitoring(); UpdateStatus(); StartMonitoring();` is used in:
@@ -198,20 +199,35 @@ Each problem has an ID (C = communication, S = status/icon, W = Wi-Fi connect, N
 - `slotWifiConnectError` (`NetworkTray.cpp:349`) treats `"ERROR"` like `AUTHENTICATION FAILED` and opens the key dialog.
 - **Fix:** if `RESULT != SUCCESS`, `DATA.wpa_state == "COMPLETED"` and `DATA.ssid` equals the requested SSID, treat it as success. Otherwise pass `DATA.wpa_state` on, so the tray can decide what to do.
 - **Update 2026-12-06:** nmdaemon now returns `TIMEOUT` / `NETID MISMATCH` with `DATA` (D4c). In a real failed attempt (N4), the client only logged `NETID MISMATCH` and the user saw nothing. The phase 4 fix must also tell the user which network wlan0 ended up on (`DATA.ssid`).
+- **Status: FIXED** (phase 4, 2026-12-06).
+  - **Client:** new `NMDaemonClient::ConnectWifiNetworkGetResult(ifname, ssid, netid, &data)`, synchronous. It returns `SUCCESS` or the reason (nmdaemon's `RESULT`, or `TRANSPORT ERROR` when nmdaemon couldn't be asked), and passes `DATA` back. `NETID MISMATCH` whose `DATA.ssid` is the requested SSID (a duplicate entry) counts as success. The request is built as JSON (an SSID with quotes used to break it).
+  - **Tray:**
+    - `TIMEOUT` / `AUTHENTICATION FAILED` on a secured network: the key dialog once ("Could not connect - enter the key for X again"), then `WPA_SETPSK` + `WPA_SAVE` and one more connect.
+    - Plain `ERROR`: a message, no key dialog.
+    - `NETID MISMATCH`: "Could not connect to X. wlan0 is connected to Y instead."
+    - `NOT AVAILABLE` and transport errors: their own messages.
+  - **Compatibility:** the old `ConnectWifiNetwork()` overloads still exist (wificonfig) and still emit `successWifiConnect` / `errorWifiConnect`, now synchronously. `dataError` comes only on transport errors; every failed connect used to produce an extra error box.
+  - **Tested:** offscreen tray against a fake nmdaemon, 11 scenarios (all results above, key dialog saved or closed, open and secured new networks, a second click during a connect).
 
 ### W2. Signal connections pile up on every attempt
 - `connectWifiNetwork` connects `successWifiConnect` and `errorWifiConnect` on every call (`NetworkTray.cpp:336-337`). `slotAddNetworkAndConnect` does the same with `successWifiNetAdd` and `errorWifiNetAdd` (`:412-413`).
 - Only `successWifiConnect` is ever disconnected (`:381`). After N attempts, the error slot runs N times: N key dialogs, N connect calls.
 - **Fix:** connect once in `programInit` (or use `Qt::UniqueConnection`).
+- **Status: FIXED** (phase 4, 2026-12-06). The tray no longer uses these shared signals: the connect, add and key steps call synchronous client functions (`ConnectWifiNetworkGetResult`, `AddNetworkGetId`, `UpdatePskAndSave`) and get the result directly. The key dialog is a local object per question with one function-pointer connection.
 
 ### W3. The retry counter is never increased
 - `numWifiConnectRetries` is checked (`:296, :328, :333`) but never incremented.
 - `DRIVER REQUEST FAILED` causes an endless retry every 3 s (`:372-376`). The guard in `slotConnect` never has any effect.
+- **Status: FIXED** (phase 4, 2026-12-06).
+  - The retry counter and the `DRIVER REQUEST FAILED` retry timer are removed (`WPA_CONNECT` never returns that result; only `WPA_SELECT` does).
+  - A `connectInProgress` flag allows one connect operation at a time; a click during a connect is ignored (tested).
+  - "Scan Wifi", "Reset Status" and the menu-open refresh/scan do nothing during a connect.
 
 ### W4. The "NOT FOUND" path connects to a slot signature that doesn't exist
 - `NetworkTray.cpp:367` uses `SLOT(slotAddNetworkAndConnect(QString,QString,bool,QString))`, but the slot is declared with 3 arguments (`NetworkTray.h:58`).
 - The string-based connection fails at runtime, so saving the key in that dialog does nothing.
 - **Fix:** use function-pointer `connect()` everywhere (the slot may take fewer arguments than the signal).
+- **Status: FIXED** (phase 4, 2026-12-06). The string-based connects and the slots involved are removed; the only remaining dialog connection (`netKey::saved`) uses a function pointer.
 
 ### W5. A newly added network is connected by SSID instead of its network ID; duplicate networks build up
 - `slotWifiConnectNetwork(QString ssid, int netid)` ignores `netid` and connects by SSID (`:421-424`).
@@ -221,10 +237,17 @@ Each problem has an ID (C = communication, S = status/icon, W = Wi-Fi connect, N
   - Connect with `ConnectWifiNetwork(IfName, netid)`.
   - Refresh `WPAConfiguredNetworks` after every add, remove or PSK change.
   - Check for an existing network before adding.
+- **Status: FIXED** (phase 4, 2026-12-06).
+  - No cached list any more: `slotConnect` reads the configured networks with the new `NMDaemonClient::GetWpaNetworkList()` on every click, so a network added earlier is found and not added again. With duplicates, an enabled entry is preferred.
+  - New networks are added with the new `AddNetworkGetId()` (WPA_ADD + WPA_SAVE, returns the id) and then connected by that id.
 
 ### W6. Open networks can't be added from the tray
 - Every unconfigured network opens the key dialog. `slotAddNetworkAndConnect` refuses an empty key (`:407`).
 - **Fix:** work out the security type from the scan data (`GetWifiNetworkSecurity`). For `OPEN`, add the network directly without the dialog.
+- **Status: FIXED** (phase 4, 2026-12-06).
+  - New `NMDaemonCheckStatus::GetLastWifiNetworkSecurity()` reads the security type from the last scan, without the "> 5 %" filter of `GetLastNetsWifiDetails`, so RSSI-0 entries work too.
+  - `OPEN` networks are added with `PROFILE: OPEN` and no dialog. Others ask for the key and pass the detected profile; with an unknown type, nmdaemon detects it.
+  - The key dialog no longer offers hex keys, which nmdaemon doesn't support.
 
 ### W7. Monitoring isn't restarted when the connect request itself fails
 - The return value of `nmdStatus->ConnectWifiNetwork()` (`:338`) is ignored.
@@ -234,12 +257,14 @@ Each problem has an ID (C = communication, S = status/icon, W = Wi-Fi connect, N
   - `connectWifiNetwork` restarts monitoring when `ConnectWifiNetwork()` returns false.
   - `slotWifiConnectError` restarts it for every unhandled result (including nmdaemon's new `TIMEOUT` and `NETID MISMATCH`), and after each key dialog closes (M6, minimal part).
   - Proper result handling stays in phase 4.
+- **Status: FIXED** (phase 4, 2026-12-06). Every connect operation runs between `beginWifiOperation()` (stop monitoring) and `endWifiOperation()` (start monitoring with a refresh). The end is guaranteed by a scope guard on every exit path: cancel, failures, early returns. The return values of `ConnectWifiNetworkGetResult`, `AddNetworkGetId` and `UpdatePskAndSave` are all checked. Tested: monitoring runs again after each of the 11 scenarios.
 
 ### W8. Several tray instances share one `NMDaemonCheckStatus`
 - `main.cpp:95-100` creates one tray per interface, all on the same client object.
 - `successWifiConnect`, `errorWifiConnect`, `successWifiNetAdd` and `errorWifiNetAdd` don't carry the interface name, so one tray can react to another tray's result.
 - Every tray connects `dataError` to its own `slotShowError`, so each error box is shown once per tray.
 - **Fix:** add the interface name to these signals, and show errors from only one place.
+- **Status: FIXED** (phase 4, 2026-12-06). The tray no longer listens to the result signals (W2), so another tray's results can't reach it. `dataError` is connected once in `main.cpp`, so each error box appears once.
 
 ---
 
@@ -289,10 +314,10 @@ Each problem has an ID (C = communication, S = status/icon, W = Wi-Fi connect, N
   - **nmdaemon D11:** the first association attempt after leaving the current access point is aborted within a millisecond (probably a late disassociation event from the old access point). The target is ignored for 10 s, and nmdaemon's interface down/up workaround then kills dhclient.
   - **nmdaemon D12:** the raised priority (500) stays after a failed connect, so a later scan made wpa_supplicant switch to Freebox-2AE167 on its own.
 - **Why the network leaves the menu:** after the failed step, the kernel scan cache no longer holds the entry, and the tray shows the cache (N2). That part is correct behaviour; the cause is D10.
-- **Client-side parts (open):**
-  - **W1 (phase 4):** `NETID MISMATCH` / `TIMEOUT` are only written to the debug log. The user gets no message and doesn't know which network wlan0 ended up on.
-  - **Tray (new, phase 4):** a network with unknown strength (RSSI 0, shown without a percentage) looks like a normal entry, although the system may not be able to use it reliably. Possible fix: mark such entries (for example `(?)`) and sort them last.
-- **Status: OPEN.** The main fixes belong in nmdaemon (D10–D12); the client parts are in phase 4.
+- **Client-side parts (fixed in phase 4, 2026-12-06):**
+  - **W1:** `NETID MISMATCH` / `TIMEOUT` used to be written only to the debug log. The user now gets a message, including which network wlan0 ended up on.
+  - **Tray:** a network with unknown strength (RSSI 0) used to look like a normal entry. It is now shown as `<SSID> (?)` and sorted last.
+- **Status: OPEN** for the main causes, which belong in nmdaemon (D10–D12). The client parts are fixed.
 
 ---
 
@@ -312,9 +337,12 @@ Each problem has an ID (C = communication, S = status/icon, W = Wi-Fi connect, N
   - **Status: FIXED** (phase 3, 2026-12-06). One `UpdateStatus()`.
 - **M6.** The netKey dialog: closing the window (instead of pressing Cancel) doesn't emit `cancel()`, so `SlotStartMonitoring` isn't called. This is partly hidden by S4, because the timer is restarted anyway.
   - **Status: PARTLY FIXED** (phase 2): monitoring is restarted after each key dialog in `slotWifiConnectError` closes. The dialog connections themselves are phase 4 (W2/W4).
+  - **Status: FIXED** (phase 4, 2026-12-06). The answer is read after `exec()` returns; only `saved()` with a non-empty key counts. Closing the window is a cancel like the Cancel button (tested), and monitoring is restarted by `endWifiOperation()` either way.
 - **M7.** `nmjsonconst.h` in `src/nmdaemon/` is an old copy of nmdaemon's version. It lacks `JSON_DATA_ERR_NO_DATA`, `JSON_PARAM_REQUEST`, `JSON_PARAM_SOCKET`, `JSON_PARAM_EVENT` and others, which are needed for M1 and for the `*_ASYNC` commands.
   - **Status: FIXED** (2026-12-05, by the user): updated from nmdaemon's version, without the nlohmann-dependent constants.
 - **M8.** WPA3 (SAE) networks are reported as `WPA2-PSK` by `GetWifiNetworkSecurity` (it only checks for `RSN`), so adding them may fail authentication.
+  - **Status: NOT FIXABLE in the client** (checked in phase 4, 2026-12-06). nmdaemon's `IES` field only names the elements (`"RSN HTCAP …"`) and doesn't contain the AKM suites, so SAE can't be recognized. wpa_supplicant can (`[RSN-SAE-CCMP]` in `wpa_cli scan_results`). Needs an nmdaemon change: report the AKM suites, for example `"AKM": ["PSK", "SAE"]`, in `WIFI_SCAN(_RESULTS)`.
+  - The SAE networks seen here (`fbx-…`) are mesh links; they are now hidden from the tray anyway (M10).
 - **M9.** (found in phase 3, 2026-12-06) A tray started while nmdaemon is not running creates no tray icon at all.
   - `main.cpp` builds the device list once, from the first refresh. With nmdaemon down that list is empty, so no `NetworkTray` is created and the program keeps running with nothing to show.
   - Monitoring itself does retry (S4), but nothing creates the trays later.
@@ -322,6 +350,7 @@ Each problem has an ID (C = communication, S = status/icon, W = Wi-Fi connect, N
 - **M10.** (found in phase 3, 2026-12-06) Hidden networks (empty SSID) are listed in the menu under their BSSID (`GetLastNetsWifiPower`).
   - Clicking one passes the BSSID as an SSID to the connect/add flow, which can't work.
   - **Possible fix:** leave hidden networks out of the tray menu (they need the SSID typed in, e.g. in wificonfig), or connect them by `BSSID`. To decide in phase 4.
+  - **Status: FIXED** (phase 4, 2026-12-06). `GetLastNetsWifiPower()` (used only by the tray) leaves out hidden networks. It also leaves out entries that are not an access point (no `E` = ESS in `CAPS`), such as the Freebox mesh links (`fbx-…`, `CAPS: "P"`, `[MESH]` in wpa_supplicant), which can't be joined as a station either. Entries without `CAPS` are kept. Tested: neither kind appears in the menu.
 
 ---
 
