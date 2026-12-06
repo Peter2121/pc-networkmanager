@@ -5,6 +5,8 @@
         <file>pics/64x64/nm-signal-50.png</file>
         <file>pics/64x64/nm-signal-75.png</file>
         <file>pics/64x64/nm-signal-100.png</file>
+        <file>pics/24x24/nm-no-connection.png</file>
+        <file>pics/256x256/nm-no-connection.png</file>
     </qresource>
     <qresource prefix="/icons/eth">
         <file>pics/64x64/nm-eth-connected.png</file>

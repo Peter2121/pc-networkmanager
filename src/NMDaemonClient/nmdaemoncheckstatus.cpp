@@ -2,7 +2,8 @@
 
 NMDaemonCheckStatus::NMDaemonCheckStatus(int refresh_time, QString socket_path) : NMDaemonClient(socket_path, true),
                                                               refreshTime(refresh_time), isMonitoring(false),
-                                                              updateInProgress(false), updatePending(false)
+                                                              updateInProgress(false), updatePending(false),
+                                                              activeScanIntervalMsec(ACTIVE_SCAN_INTERVAL_DEFAULT_MSEC)
 {
     spy = nullptr;
     timerMonitoring = new QTimer(this);
@@ -117,17 +118,27 @@ bool NMDaemonCheckStatus::UpdateStatusWifi()
             qDebug() << "UpdateStatusWifi: interface " << s << " is down, not scanned";
             continue;
         }
-        // N2/N3: the periodic refresh uses the kernel's cached scan results
-        // only. An active WIFI_SCAN on an associated interface takes it out of
-        // the connected state: with the real nmdaemon (2026-12-05) the station
-        // went to "no carrier"/SCANNING and re-associated, often to another AP
-        // of the same network, and WIFI_STATUS right after it was empty. The
-        // old code did that on every refresh (every 60-180 s).
-        // Trade-off: with no background scan (-bgscan) the cache expires
-        // entries (scanvalid 60), so while connected the list can be
-        // incomplete; while disconnected wpa_supplicant scans by itself and the
-        // cache is fresh. Active scans: ScanWifi() only (explicit user action).
-        json_object = ScanWifiInterface(s, false);
+        // N2/N3 scan policy (investigated 2026-12-05/06, see PROBLEMS.md N3):
+        // - While associated, net80211 adds or updates scan cache entries only
+        //   during a scan, so the cached list freezes (signal values) and new
+        //   networks are not discovered: an active scan is needed now and then.
+        //   One scan covers 2.4 and 5 GHz (iwlwifi SINGLE_SCAN_ON_ALL_BANDS);
+        //   there is no background scan (LinuxKPI built without
+        //   LKPI_80211_BGSCAN), so it is the same scan whatever flags are used.
+        // - But every active scan makes wpa_supplicant re-run its roaming
+        //   decision on the new results, which are unreliable here (RSSI 0 or
+        //   stale values for some APs). It then often roams to another AP of
+        //   the same network: ~1 s link down plus a DHCP renewal (~6 s without
+        //   IP). The old code scanned actively on every refresh (60-180 s).
+        // So:
+        // - not associated: active scan - nothing to roam away from;
+        // - associated: active scan only every activeScanIntervalMsec
+        //   (default 10 min, 0 = never), the cached results otherwise.
+        // Explicit user actions use ScanWifi().
+        const bool associated = (getIfMedia(s).first == "ASSOCIATED");
+        const bool active = !associated ||
+                            ( (activeScanIntervalMsec > 0) && IsActiveScanDue(s, activeScanIntervalMsec) );
+        json_object = ScanWifiInterface(s, active);
         if(json_object.isEmpty())
         {
             // N1: the cached results could not be read - keep the previous
@@ -179,6 +190,10 @@ QJsonObject NMDaemonCheckStatus::ScanWifiInterface(const QString& ifname, bool a
     QString req_string;
     if(active)
     {
+        // Remember the attempt (not only a success), so a failing scan is not
+        // retried on every refresh
+        lastActiveScan[ifname] = QDateTime::currentDateTime();
+        qDebug() << "ScanWifiInterface: active scan of " << ifname;
         req_string = QString::asprintf(CMD_WIFI_SCAN.c_str(), ifname.toStdString().c_str());
         ret_object = AsyncSendCommandGetResult(req_string, "ScanWifiInterface-scan");
         if(!ret_object.empty())
@@ -205,21 +220,39 @@ void NMDaemonCheckStatus::SetLastWifiNetStatus(const QString& ifname, const QJso
     lastWifiNetStatus.push_back(QPair<QString,QJsonObject>(ifname, net_status));
 }
 
-bool NMDaemonCheckStatus::ScanWifi(QString ifname)
+bool NMDaemonCheckStatus::IsActiveScanDue(const QString& ifname, int max_age_msec) const
 {
-    // A full refresh is running (we are inside its nested event loop): it scans
-    // anyway and would overwrite our result when it finishes - just make sure
-    // one more refresh follows it.
+    auto it = lastActiveScan.constFind(ifname);
+    if(it == lastActiveScan.constEnd())
+        return true;
+    return it.value().msecsTo(QDateTime::currentDateTime()) >= max_age_msec;
+}
+
+void NMDaemonCheckStatus::SetActiveScanInterval(int msec)
+{
+    activeScanIntervalMsec = (msec > 0) ? msec : 0;
+}
+
+bool NMDaemonCheckStatus::ScanWifi(QString ifname, int max_age_msec)
+{
+    // A full refresh is running (we are inside its nested event loop). It
+    // would overwrite our result with its own when it finishes, and it no
+    // longer always scans actively - so retry shortly, after it.
     if(updateInProgress)
     {
-        qDebug() << "ScanWifi: refresh in progress, scheduling a full refresh after it instead";
-        updatePending = true;
+        qDebug() << "ScanWifi: refresh in progress, retrying in " << SCAN_RETRY_MSEC << " msec";
+        QTimer::singleShot(SCAN_RETRY_MSEC, this, [this, ifname, max_age_msec]() { ScanWifi(ifname, max_age_msec); });
         return true;
     }
     if(!isUp(ifname))
     {
         qDebug() << "ScanWifi: interface " << ifname << " is down, not scanned";
         return false;
+    }
+    if( (max_age_msec > 0) && !IsActiveScanDue(ifname, max_age_msec) )
+    {
+        qDebug() << "ScanWifi: last active scan of " << ifname << " is less than " << max_age_msec << " msec old, skipped";
+        return true;
     }
     QJsonObject net_status = ScanWifiInterface(ifname, true);
     if(net_status.isEmpty())
@@ -293,11 +326,12 @@ QPair<QString,int> NMDaemonCheckStatus::GetLastIfWifiNetwork(QString ifname) con
             return ret_status;  // not connected
         if(bssid.isEmpty())
         {
-            // S7: the kernel reports no BSSID while the interface is briefly out
-            // of its connected state (e.g. a background scan), although it stays
-            // associated - seen with the real nmdaemon in 1 of 4 refreshes. Trust
-            // IF_LIST's media state then. Without association, a non-empty SSID
-            // is only the network wpa_supplicant is trying to join.
+            // S7: the kernel reports no BSSID while the station is (re)associating,
+            // e.g. during a roam wpa_supplicant started after a scan (N3) - seen
+            // with the real nmdaemon in 1 of 4 refreshes. If IF_LIST (read a
+            // moment earlier) says ASSOCIATED, keep showing the network. Without
+            // association, a non-empty SSID is only the network wpa_supplicant
+            // is trying to join.
             if(getIfMedia(ifname).first != "ASSOCIATED")
                 return ret_status;  // not connected
             qDebug() << "GetLastIfWifiNetwork: " << ifname << " has SSID " << ssid << " but no BSSID; associated, so considered connected";

@@ -9,6 +9,9 @@
 #include <QTranslator>
 #include <QWidgetAction>
 #include <QMetaType>
+#include <QApplication>
+#include <QHash>
+#include <algorithm>
 #include <iostream>
 
 #include "NetworkTray.h"
@@ -47,7 +50,8 @@ NetworkTray::NetworkTray(NMDaemonCheckStatus* nmds) : QDialog(), dialogNetKey(nu
      {
          SeparatorActions[i] = nullptr;
      }
-     dialogEthernetConfig=std::make_unique<ethernetconfig>();
+     // M3: an unused ethernetconfig (with its own NMDaemonCheckStatus) used to
+     // be created here for every tray
      EthConfig = nullptr;
      WlanConfig = nullptr;
      fileWatcherClosed = nullptr;
@@ -119,19 +123,10 @@ void NetworkTray::programInit(QString device)
     fileWatcherClosed = 0;
     DEVICE = 0;
     IfName = device;
-    QAction* connect_action = nullptr;
-    //
-    // Load the icons we'll be using into memory
-    // TODO:
-    // 1. Use icons from theme if configured
-    // 2. Move private icons to binary resource and load it
-    //
+    // Icons: from the icon theme if it has them, else our own (resources)
     loadIcons();
     TrayIcon = new QSystemTrayIcon(this);
 
-    QString tmp;
-    QIcon status_icon;
-    QString status;
     bool is_disconnected = false;
 
     for(short i=0; i<NUM_SEPARATORS; i++)
@@ -196,76 +191,25 @@ void NetworkTray::programInit(QString device)
     }
     TrayIconMenu->addAction(SeparatorActions[0]);
 
-  if(IsWireless)
-  {
-    TrayIcon->setIcon(IconWifiDisconnect);
-    QPair<QString,int> wifi_status = nmdStatus->GetLastIfWifiNetwork(device);
-    if(!wifi_status.first.isEmpty())
-    {
-        LastWifiNetwork = wifi_status.first;
-        LastWifiPower = wifi_status.second;
-        status = getWifiStatusLine(wifi_status, true);
-        StatusAction  = new QAction(status, this);
-        if(wifi_status.second>0)
-        {
-            TrayIcon->setIcon(getWifiIcon(wifi_status.second));
-            StatusAction->setIcon(getWifiIcon(wifi_status.second));
-        }
-    }
-    else
-    {
-        status = ">>> " + tr("disconnected") + " <<<";
-        StatusAction  = new QAction(status, this);
-    }
+    // Status entry; its text and icon, the tray icon, the tooltip and the
+    // network entries are all set by UpdateStatus()
+    StatusAction = new QAction(IfName, this);
     connect(StatusAction, &QAction::triggered, this, &NetworkTray::slotShowIfStatus);
     TrayIconMenu->addAction(StatusAction);
-
-    TrayIconMenu->addAction(SeparatorActions[1]);
-    QVector<QPair<QString,int>> wifi_networks = nmdStatus->GetLastNetsWifiPower(device);
-    foreach(const auto &net, wifi_networks)
-    {
-        if( !wifi_status.first.isEmpty() && (net.first == wifi_status.first) )
-            continue;
-        status = getWifiStatusLine(net, false);
-        connect_action = new QAction(status, this);
-        connect_action->setData(net.first);
-        if(net.second>0)
-        {
-            connect_action->setIcon(getWifiIcon(net.second));
-        }
-        connect(connect_action, &QAction::triggered, this, &NetworkTray::slotConnect);
-        TrayIconMenu->addAction(connect_action);
-        ConnectActions.append(connect_action);
-    }
-  }
-  else
-  {
-      if(is_up_and_running)
-      {
-        TrayIcon->setIcon(IconWiredConnect);
-      }
-      else
-      {
-        TrayIcon->setIcon(IconWiredDisconnect);
-      }
-    StatusAction  = new QAction(IfName, this);
-    StatusAction->setIcon(IconWiredConnect);
-    connect(StatusAction, &QAction::triggered, this, &NetworkTray::slotShowIfStatus);
-    TrayIconMenu->addAction(StatusAction);
-  }
-
-  TrayIconMenu->addAction(SeparatorActions[2]);
-  TrayIconMenu->addAction(QuitAction);
-  TrayIcon->setContextMenu(TrayIconMenu);
-  TrayIcon->show();
-  connect(nmdStatus, &NMDaemonCheckStatus::wifiIfListUpdated, this, &NetworkTray::UpdateStatus);
-  connect(nmdStatus, &NMDaemonCheckStatus::ifStatusUpdated, this, &NetworkTray::UpdateStatus);
-  connect(nmdStatus, &NMDaemonCheckStatus::wifiNetStatusUpdated, this, &NetworkTray::UpdateStatus);
-  connect(nmdStatus, &NMDaemonCheckStatus::wifiIfStatusUpdated, this, &NetworkTray::UpdateStatus);
-  connect(nmdStatus, &NMDaemonCheckStatus::dataError, this, &NetworkTray::slotShowError);
-  connect(TrayIconMenu, &QMenu::aboutToShow, this, &NetworkTray::setActiveScanTimeout);
-  connect(TrayIconMenu, &QMenu::aboutToHide, this, &NetworkTray::setIdleScanTimeout);
-  LastUpdateTime = QDateTime::currentDateTime();
+    if(IsWireless)
+        TrayIconMenu->addAction(SeparatorActions[1]);  // network entries go between [1] and [2]
+    TrayIconMenu->addAction(SeparatorActions[2]);
+    TrayIconMenu->addAction(QuitAction);
+    TrayIcon->setContextMenu(TrayIconMenu);
+    // S1: one notification per complete refresh (wifiIfListUpdated and
+    // wifiIfStatusUpdated were connected here, but are never emitted)
+    connect(nmdStatus, &NMDaemonCheckStatus::statusUpdated, this, &NetworkTray::UpdateStatus);
+    connect(nmdStatus, &NMDaemonCheckStatus::dataError, this, &NetworkTray::slotShowError);
+    connect(TrayIconMenu, &QMenu::aboutToShow, this, &NetworkTray::setActiveScanTimeout);
+    connect(TrayIconMenu, &QMenu::aboutToHide, this, &NetworkTray::setIdleScanTimeout);
+    // Initial state, from the status main() fetched before creating the trays
+    UpdateStatus();
+    TrayIcon->show();
 }
 
 QString NetworkTray::getWifiStatusLine(QPair<QString,int> wifi_status, bool connected)
@@ -398,7 +342,8 @@ void NetworkTray::slotWifiConnectSuccess(QString)
 {
     disconnect(nmdStatus, SIGNAL(successWifiConnect(QString)), this, SLOT(slotWifiConnectSuccess(QString)));
     nmdStatus->UpdateStatus();
-    nmdStatus->StartMonitoring();
+    // S4: just refreshed - start only the timer (was a second full refresh)
+    nmdStatus->StartMonitoring(false);
 }
 
 void NetworkTray::slotUpdatePskAndConnect(QString key, QString ssid, bool hexkey, QString security)
@@ -457,136 +402,182 @@ void NetworkTray::slotWifiAddError(QString ssid, QString result)
 
 void NetworkTray::UpdateStatus()
 {
-    QAction* new_action = nullptr;
-    QString status;
-    QIcon void_icon;
-    bool found = false;
-    QString strnet;
-    char *ch = nullptr;
-
-    if( (QDateTime::currentDateTime().toSecsSinceEpoch()-LastUpdateTime.toSecsSinceEpoch())*1000 < UPDATE_MSEC/2)
-        return;
-
+    // S1: connected to NMDaemonCheckStatus::statusUpdated(), emitted once per
+    // complete refresh (and after ScanWifi), so the saved status is complete
+    // and consistent here. The old 2.5 s throttle dropped exactly the update
+    // that carried the Wi-Fi data, so the tray lagged a whole refresh cycle.
     if(IsWireless)
+        UpdateWifiStatus();
+    else
+        UpdateWiredStatus();
+}
+
+void NetworkTray::UpdateWifiStatus()
+{
+    const QPair<QString,int> wifi_status = nmdStatus->GetLastIfWifiNetwork(IfName);
+    const QString ip4 = getIPv4Address();
+    QString tooltip;
+    if(!wifi_status.first.isEmpty())
     {
-        // Update connected network menu item and tray icon
-        QPair<QString,int> wifi_status = nmdStatus->GetLastIfWifiNetwork(IfName);
-        //getIfMedia(IfName) if the status is not "Associated" - we should not consider this network as connected to
-        if(!wifi_status.first.isEmpty())
-        {
-            if( (wifi_status.first != LastWifiNetwork) || (wifi_status.second != LastWifiPower) )
-            // We need to change tray icon and menu item with current wi-fi network
-            {
-                status = getWifiStatusLine(wifi_status, true);
-                StatusAction->setText(status);
-                LastWifiNetwork = wifi_status.first;
-                if(wifi_status.second>0)
-                {
-                    StatusAction->setIcon(getWifiIcon(wifi_status.second));
-                    LastWifiPower = wifi_status.second;
-                }
-                else
-                {
-                    StatusAction->setIcon(void_icon);
-                    LastWifiPower = 0;
-                }
-                TrayIcon->setIcon(getWifiIcon(wifi_status.second));
-            }
-        }
-        else
-        {
-            status = ">>> " + tr("disconnected") + " <<<";
-            StatusAction->setText(status);
-            StatusAction->setIcon(void_icon);
-            TrayIcon->setIcon(getWifiIcon(0));
-            LastWifiPower = 0;
-            LastWifiNetwork = "";
-        }
-        // Update network list
-        QVector<QPair<QString,int>> wifi_networks = nmdStatus->GetLastNetsWifiPower(IfName);
-        // First outer cycle - by networks
-        foreach(const auto &net, wifi_networks)
-        {
-            //if(wifi_status.first.isEmpty())
-            //    continue;
-            if(net.first == wifi_status.first)
-                continue;
-            found = false;
-            QMutableVectorIterator<QAction*> actions(ConnectActions);
-            // First inner cycle - by actions
-            while (actions.hasNext())
-            {
-                auto action = actions.next();
-                auto net_action = action->text().split(" ").at(0);
-                if(net.first == net_action)
-                {
-                    found = true;
-                    if(getWifiStatusLine(net, false) != action->text())
-                    {
-                        action->setText(getWifiStatusLine(net, false));
-                        TrayIconMenu->update();
-                    }
-                    break;
-                }
-            }
-            if( (!found) && (net.first != wifi_status.first) )
-            // Action not found for this network, we need to create it, add to ConnectActions list and insert into TrayIconMenu
-            {
-                new_action = new QAction(getWifiStatusLine(net, false), this);
-                new_action->setData(net.first);
-                if(net.second>0)
-                    new_action->setIcon(getWifiIcon(net.second));
-                connect(new_action, &QAction::triggered, this, &NetworkTray::slotConnect);
-                TrayIconMenu->insertAction(SeparatorActions[2], new_action);
-                ConnectActions.append(new_action);
-                TrayIconMenu->update();
-            }
-        }
-        // Second outer cycle - by actions
-        for(int i=0; i<ConnectActions.length(); i++)
-        {
-            QAction* action = ConnectActions[i];
-            if(action == nullptr)
-                continue;
-            if(action->text().isEmpty())
-                continue;
-            strnet = action->text().split(" ").at(0);
-            if(strnet.isEmpty())
-                continue;
-            found = false;
-            // Second inner cycle - by networks
-            foreach(const auto &net, wifi_networks)
-            {
-                if(net.first == wifi_status.first)
-                    continue;
-                if(net.first == strnet)
-                {
-                    found = true;
-                    break;
-                }
-            }
-            if(!found)
-            // Network not found, we need to remove the action from TrayIconMenu and from ConnectActions list
-            {
-                TrayIconMenu->removeAction(action);
-                ConnectActions.removeOne(action);
-            }
-        }
+        int power = wifi_status.second;
+        // S5: 0 means connected but the strength is unknown (the AP is not in
+        // the last scan results). Keep the last known strength of the same
+        // network instead of showing the weakest-signal icon.
+        if( (power <= 0) && (wifi_status.first == LastWifiNetwork) )
+            power = LastWifiPower;
+        LastWifiNetwork = wifi_status.first;
+        LastWifiPower = power;
+        // Strength still unknown (e.g. right after start): a medium "connected" icon
+        const QIcon icon = (power > 0) ? getWifiIcon(power) : IconWifiConnect50;
+        StatusAction->setText(getWifiStatusLine(QPair<QString,int>(wifi_status.first, power), true));
+        StatusAction->setIcon(icon);
+        TrayIcon->setIcon(icon);
+        tooltip = IfName + ": " + wifi_status.first;
+        if(power > 0)
+            tooltip += " (" + QString::number(power) + "%)";
     }
     else
-    // Update wire connection status
     {
-        auto is_up_and_running = nmdStatus->isUpAndRunning(IfName);
-        if(is_up_and_running)
+        LastWifiNetwork.clear();
+        LastWifiPower = 0;
+        const QString state = nmdStatus->isUp(IfName) ? tr("disconnected") : tr("disabled");
+        StatusAction->setText(">>> " + state + " <<<");
+        // S5: own "no connection" icon - it used to be the same icon as a very
+        // weak signal (nm-signal-00)
+        StatusAction->setIcon(IconWifiNoConnection);
+        TrayIcon->setIcon(IconWifiNoConnection);
+        tooltip = IfName + ": " + state;
+    }
+    if(!ip4.isEmpty())
+        tooltip += "\n" + ip4;
+    TrayIcon->setToolTip(tooltip);
+    UpdateNetworkList(wifi_status.first);
+}
+
+void NetworkTray::UpdateWiredStatus()
+{
+    // Link state from the media status (cable plugged in), not only the UP and
+    // RUNNING flags: RUNNING stays set with the cable unplugged
+    const bool connected = nmdStatus->isUpAndRunning(IfName) &&
+                           (nmdStatus->getIfMedia(IfName).first != "NO_CARRIER");
+    const QString state = connected ? tr("connected") :
+                          (nmdStatus->isUp(IfName) ? tr("disconnected") : tr("disabled"));
+    const QIcon icon = connected ? IconWiredConnect : IconWiredDisconnect;
+    TrayIcon->setIcon(icon);
+    StatusAction->setIcon(icon);    // S5: was always the "connected" icon
+    StatusAction->setText(IfName + " (" + state + ")");
+    QString tooltip = IfName + ": " + state;
+    const QString ip4 = getIPv4Address();
+    if(!ip4.isEmpty())
+        tooltip += "\n" + ip4;
+    TrayIcon->setToolTip(tooltip);
+}
+
+void NetworkTray::UpdateNetworkList(const QString& connected_ssid)
+{
+    // S6: one menu entry per SSID - several access points or bands of the same
+    // network are merged, keeping the strongest signal - sorted by signal.
+    // Entries are identified by the SSID stored in data(); the old code used
+    // the first word of the text, so SSIDs with spaces never appeared and
+    // duplicate SSIDs made one entry flicker between their values.
+    QVector<QPair<QString,int>> networks;
+    QHash<QString,int> index;
+    for(const auto &net : nmdStatus->GetLastNetsWifiPower(IfName))
+    {
+        if(net.first.isEmpty() || (net.first == connected_ssid))
+            continue;
+        auto it = index.constFind(net.first);
+        if(it == index.constEnd())
         {
-            TrayIcon->setIcon(IconWiredConnect);
+            index.insert(net.first, networks.size());
+            networks.append(net);
         }
         else
+            networks[it.value()].second = qMax(networks[it.value()].second, net.second);
+    }
+    std::stable_sort(networks.begin(), networks.end(),
+                     [](const QPair<QString,int>& a, const QPair<QString,int>& b)
+                     { return (a.second != b.second) ? (a.second > b.second) : (a.first < b.first); });
+
+    // Entries of networks that are gone (or now connected) - removed and deleted
+    // (the old code never deleted them)
+    for(QAction* action : QVector<QAction*>(ConnectActions))
+    {
+        if(!index.contains(action->data().toString()))
         {
-            TrayIcon->setIcon(IconWiredDisconnect);
+            TrayIconMenu->removeAction(action);
+            ConnectActions.removeOne(action);
+            action->deleteLater();
         }
     }
-    LastUpdateTime = QDateTime::currentDateTime();
+
+    // Update the existing entries, create the missing ones
+    QVector<QAction*> ordered;
+    for(const auto &net : networks)
+    {
+        QAction* action = nullptr;
+        for(QAction* a : ConnectActions)
+        {
+            if(a->data().toString() == net.first)
+            {
+                action = a;
+                break;
+            }
+        }
+        if(action == nullptr)
+        {
+            action = new QAction(this);
+            action->setData(net.first);
+            connect(action, &QAction::triggered, this, &NetworkTray::slotConnect);
+            ConnectActions.append(action);
+        }
+        action->setText(getWifiStatusLine(net, false));
+        action->setIcon( (net.second > 0) ? getWifiIcon(net.second) : QIcon() );
+        ordered.append(action);
+    }
+
+    // Put them in order between SeparatorActions[1] and [2]; only touch the
+    // menu when the order changed (it may be open right now)
+    QVector<QAction*> in_menu;
+    for(QAction* a : TrayIconMenu->actions())
+    {
+        if(ordered.contains(a))
+            in_menu.append(a);
+    }
+    if(in_menu != ordered)
+    {
+        for(QAction* a : ordered)
+            TrayIconMenu->removeAction(a);
+        for(QAction* a : ordered)
+            TrayIconMenu->insertAction(SeparatorActions[2], a);
+    }
+    ConnectActions = ordered;
+}
+
+QString NetworkTray::getIPv4Address() const
+{
+    // Primary IPv4 address of this interface from the last IF_LIST (for the
+    // tooltip); the first IPv4 address if none is marked primary
+    QString first_addr;
+    for(const auto &v : nmdStatus->getLastIfStatus())
+    {
+        const QJsonObject ifo = v.toObject();
+        if(ifo.value(QString::fromStdString(JSON_PARAM_IF_NAME)).toString() != IfName)
+            continue;
+        for(const auto &a : ifo.value(QString::fromStdString(JSON_PARAM_ADDRESSES)).toArray())
+        {
+            const QJsonObject ao = a.toObject();
+            const QString type = ao.value(QString::fromStdString(JSON_PARAM_ADDR_TYPE)).toString();
+            const QString addr = ao.value(type).toObject().value(QString::fromStdString(JSON_PARAM_IPV4_ADDR)).toString();
+            if(addr.isEmpty())
+                continue;
+            if(ao.value(QString::fromStdString(JSON_PARAM_ADDR_PRIMARY)).toBool())
+                return addr;
+            if(first_addr.isEmpty())
+                first_addr = addr;
+        }
+    }
+    return first_addr;
 }
 
 void NetworkTray::slotShowIfStatus()
@@ -603,7 +594,7 @@ void NetworkTray::slotShowError(QString source, QString message)  // C6: same or
 QIcon NetworkTray::getWifiIcon(int power)
 {
     if(power<25)
-        return IconWifiDisconnect;
+        return IconWifiConnect00;
     else if(power<40)
         return IconWifiConnect25;
     else if(power<70)
@@ -615,14 +606,10 @@ QIcon NetworkTray::getWifiIcon(int power)
 }
 
 void  NetworkTray::checkIfStatus() {
-    nmdStatus->UpdateStatusJails();
-    nmdStatus->UpdateStatusInterfaces();
-    if(IsWireless)
-    {
-        nmdStatus->StopMonitoring();
-        nmdStatus->UpdateStatusWifi();
-        nmdStatus->StartMonitoring();
-    }
+    // M5/S4: one full refresh after the interface configuration changed. It
+    // used to refresh interfaces, jails and Wi-Fi one by one and then call
+    // StartMonitoring(), which refreshed everything a second time.
+    nmdStatus->UpdateStatus();
 }
 
 void  NetworkTray::openConfigDlg() {
@@ -657,9 +644,10 @@ void NetworkTray::resetWpaSupplicant() {
 
 void NetworkTray::scanWifi()
 {
-    nmdStatus->StopMonitoring();
-    nmdStatus->UpdateStatus();
-    nmdStatus->StartMonitoring();
+    // N2: explicit user request - always an active scan (the periodic refresh
+    // mostly reads the cache while associated). Note: on an associated
+    // interface wpa_supplicant may roam to another AP afterwards (N3).
+    nmdStatus->ScanWifi(IfName);
 }
 
 void NetworkTray::setIdleScanTimeout()
@@ -669,10 +657,20 @@ void NetworkTray::setIdleScanTimeout()
 
 void NetworkTray::setActiveScanTimeout()
 {
-    nmdStatus->StopMonitoring();
-    nmdStatus->UpdateStatus();
     nmdStatus->SetInterval(ACTIVE_REFRESH_TIME_MSEC);
-    nmdStatus->StartMonitoring();
+    // S4: the menu opens at once with the current state; the refresh runs
+    // afterwards from the event loop and updates the open menu through
+    // statusUpdated(). This used to be StopMonitoring + a blocking
+    // UpdateStatus + StartMonitoring (= a second refresh) before the menu could
+    // appear.
+    // N2: opening the menu also counts as a user request for a fresh network
+    // list - skipped if the last active scan is recent, so opening the menu
+    // several times in a row doesn't scan (and possibly roam, N3) each time.
+    QTimer::singleShot(0, this, [this]() {
+        nmdStatus->UpdateStatus();
+        if(IsWireless)
+            nmdStatus->ScanWifi(IfName, MENU_SCAN_MAX_AGE_MSEC);
+    });
 }
 
 // Load all the icons we'll be using
@@ -681,7 +679,7 @@ void NetworkTray::loadIcons() {
     IconWiredConnect.addFile(PROGPATH + "/pics/scalable/nm-adhoc.svg");
     IconWiredDisconnect.addFile( PROGPATH + "/pics/scalable/nm-no-connection.svg");
     IconWifiConnect.addFile( PROGPATH + "/pics/scalable/nm-signal-100.svg");
-    IconWifiDisconnect.addFile( PROGPATH + "/pics/scalable/nm-signal-00.svg");
+    IconWifiConnect00.addFile( PROGPATH + "/pics/scalable/nm-signal-00.svg");
     IconWifiConnect25.addFile( PROGPATH + "/pics/scalable/nm-signal-25.svg");
     IconWifiConnect50.addFile( PROGPATH + "/pics/scalable/nm-signal-50.svg");
     IconWifiConnect75.addFile( PROGPATH + "/pics/scalable/nm-signal-75.svg");
@@ -690,30 +688,6 @@ void NetworkTray::loadIcons() {
 #else
     IconWiredConnect.addFile(":icons/eth/pics/64x64/nm-eth-connected.png");
     IconWiredDisconnect.addFile(":icons/eth/pics/64x64/nm-eth-disconnected.png");
-    /*
-    IconWifiConnect.addFile(":icons/wifi/pics/64x64/nm-signal-100.png");
-    IconWifiDisconnect.addFile(":icons/wifi/pics/64x64/nm-signal-00.png");
-    IconWifiConnect25.addFile(":icons/wifi/pics/64x64/nm-signal-25.png");
-    IconWifiConnect50.addFile(":icons/wifi/pics/64x64/nm-signal-50.png");
-    IconWifiConnect75.addFile(":icons/wifi/pics/64x64/nm-signal-75.png");
-    */
-/*
-    IconWiredConnect.addFile(PROGPATH + "/pics/64x64/nm-adhoc.png");
-    IconWiredDisconnect.addFile( PROGPATH + "/pics/64x64/nm-no-connection.png");
-    IconWifiConnect.addFile( PROGPATH + "/pics/64x64/nm-signal-100.png");
-    IconWifiDisconnect.addFile( PROGPATH + "/pics/64x64/nm-signal-00.png");
-    IconWifiConnect25.addFile( PROGPATH + "/pics/64x64/nm-signal-25.png");
-    IconWifiConnect50.addFile( PROGPATH + "/pics/64x64/nm-signal-50.png");
-    IconWifiConnect75.addFile( PROGPATH + "/pics/64x64/nm-signal-75.png");
-
-    IconWiredConnect.addFile(PROGPATH + "/pics/24x24/nm-adhoc.png");
-    IconWiredDisconnect.addFile( PROGPATH + "/pics/24x24/nm-no-connection.png");
-    IconWifiConnect.addFile( PROGPATH + "/pics/24x24/nm-signal-100.png");
-    IconWifiDisconnect.addFile( PROGPATH + "/pics/24x24/nm-signal-00.png");
-    IconWifiConnect25.addFile( PROGPATH + "/pics/24x24/nm-signal-25.png");
-    IconWifiConnect50.addFile( PROGPATH + "/pics/24x24/nm-signal-50.png");
-    IconWifiConnect75.addFile( PROGPATH + "/pics/24x24/nm-signal-75.png");
-*/
     IconLocked.addFile(":icons/lock/pics/object-locked.png");
     IconUnlocked.addFile(":icons/lock/pics/object-unlocked.png");
 #endif
@@ -723,15 +697,24 @@ void NetworkTray::loadIcons() {
     IconScan = QIcon::fromTheme("cm_refresh");
     IconSave = QIcon::fromTheme("filesave");
 
-    IconWifiConnect = QIcon::fromTheme("nm-signal-100");
-    IconWifiDisconnect = QIcon::fromTheme("nm-signal-00");
-    IconWifiConnect25 = QIcon::fromTheme("nm-signal-25");
-    IconWifiConnect50 = QIcon::fromTheme("nm-signal-50");
-    IconWifiConnect75 = QIcon::fromTheme("nm-signal-75");
+    // S5: the theme's icon if the theme has it, else our own from the
+    // resources. These used to be theme-only, so with a theme lacking
+    // nm-signal-* the icons were null and the tray showed nothing.
+    IconWifiConnect = QIcon::fromTheme("nm-signal-100", QIcon(":icons/wifi/pics/64x64/nm-signal-100.png"));
+    IconWifiConnect00 = QIcon::fromTheme("nm-signal-00", QIcon(":icons/wifi/pics/64x64/nm-signal-00.png"));
+    IconWifiConnect25 = QIcon::fromTheme("nm-signal-25", QIcon(":icons/wifi/pics/64x64/nm-signal-25.png"));
+    IconWifiConnect50 = QIcon::fromTheme("nm-signal-50", QIcon(":icons/wifi/pics/64x64/nm-signal-50.png"));
+    IconWifiConnect75 = QIcon::fromTheme("nm-signal-75", QIcon(":icons/wifi/pics/64x64/nm-signal-75.png"));
+    // S5: own icon for "not connected" (it was the same as a very weak signal)
+    QIcon no_connection;
+    no_connection.addFile(":icons/wifi/pics/24x24/nm-no-connection.png");
+    no_connection.addFile(":icons/wifi/pics/256x256/nm-no-connection.png");
+    IconWifiNoConnection = QIcon::fromTheme("nm-no-connection", no_connection);
 }
 
 void NetworkTray::slotQuit() {
-   exit(0);
+   // M4: quit the event loop normally; exit(0) skipped all destructors
+   qApp->quit();
 }
 
 bool NetworkTray::isNetworkConfigured(QString ssid) {

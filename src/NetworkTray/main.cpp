@@ -35,24 +35,29 @@ int  main(int argc, char *argv[]) {
     NMDaemonCheckStatus* nmd_status;
     QApplication a(argc, argv);
     nmd_status = new NMDaemonCheckStatus();
+    // Runs the first full refresh synchronously (M2: the sleep(2) that
+    // followed it was useless)
     nmd_status->StartMonitoring();
-    sleep(2);
     QJsonArray if_status = nmd_status->getLastIfStatus();
     if(!if_status.empty())
     {
         foreach (const QJsonValue &v, if_status)
         {
             json_object = v.toObject();
+            json_value = json_object.value("INTERFACE NAME");
+            dev = json_value.toString();
+            // M2: a wireless interface always gets a tray, whatever its media
+            // state - nmdaemon omits STATUS when the media state is unknown,
+            // and such a wlan used to get no tray at all
+            const bool is_wifi = dev.startsWith("wlan");
             json_value = json_object.value("STATUS");
             str_value = json_value.toString();
-            if( (str_value!="ACTIVE") && (str_value!="ASSOCIATED") && (str_value!="NO_CARRIER"))
+            if( !is_wifi && (str_value!="ACTIVE") && (str_value!="ASSOCIATED") && (str_value!="NO_CARRIER"))
                 continue;
             json_value = json_object.value("MEDIA");
             str_value = json_value.toString();
-            if(!str_value.contains("Ethernet") && !str_value.contains("Wireless Ethernet"))
+            if( !is_wifi && !str_value.contains("Ethernet") )
                 continue;
-            json_value = json_object.value("INTERFACE NAME");
-            dev = json_value.toString();
             bool filtered = false;
             for (const QString &prefix : DEVICE_FILTER) {
                 if (dev.startsWith(prefix)) {

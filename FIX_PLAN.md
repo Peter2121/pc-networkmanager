@@ -112,7 +112,7 @@ Goal: the saved status is always complete and consistent; there is exactly one "
    - Sort by signal.
    - Call `deleteLater()` on removed entries.
    - Share one function between `programInit` and `UpdateStatus`, so the code that builds the list isn't duplicated.
-4. **Menu open (`setActiveScanTimeout`, `:652`):** no more Stop/UpdateStatus/Start. Only call `ScanWifi()` when the last active scan is old (phase 2.5) and set the active interval. **Menu close:** go back to the idle interval.
+4. **Menu open (`setActiveScanTimeout`):** the deferred `ScanWifi(IfName, 60 s)` and `StartMonitoring(false)` are already in place (2026-12-06 scan policy). Left for phase 3: drop the remaining `StopMonitoring()`/`UpdateStatus()` (refresh via `statusUpdated()` instead). **Menu close:** go back to the idle interval (already done).
 5. **M2:**
    - `main.cpp`: remove `sleep(2)`.
    - Create a tray for a wireless interface even when its `STATUS` is missing or `UNKNOWN`: select it by the `wlan` name prefix or by `MEDIA`, not by `STATUS`.
@@ -195,10 +195,19 @@ Goal: the saved status is always complete and consistent; there is exactly one "
 - **Phase 1: DONE (2026-12-05).** C1b, C2, C4, C5 and C6 fixed; C3 partly (short-term guard). Tested with a fake nmdaemon and the real one, including `service nmdaemon restart`. See the **Status** lines in `PROBLEMS.md`.
 - **Phase 2: DONE (2026-12-05).** S2, S5 (strength cap), S7, N1 and N2 fixed; S3 and S4 in the client layer; new `statusUpdated()` signal and `ScanWifi()`. Tested with a fake nmdaemon (all cases) and the real one (read-only).
   - **Changed vs. the plan:**
-    - **N3 / nmdaemon D9:** an active `WIFI_SCAN` disconnects an associated interface, so periodic refreshes use only `WIFI_SCAN_RESULTS`. Active scans happen only via `ScanWifi()`.
+    - **N3 / nmdaemon D9:** after an active scan on an associated interface, wpa_supplicant often roams to another access point (unreliable scan results; no background scan on this hardware). The phase 2 commit removed all periodic active scans; that was replaced on 2026-12-06 by the scan policy below.
     - **W7 / M6 minimal part:** moved forward from phase 4. Monitoring is restarted on every connect-error path, because the status updates no longer restart the timer by themselves.
     - **X1 (wificonfig):** "Rescan" uses `ScanWifi()` and no longer adds a connection per click.
-  - **For phase 3:** while D9 is open, the menu-open handler should *not* start an active scan (it would reconnect wlan0 every time the menu opens). Only the explicit "Scan Wifi" action should call `ScanWifi()`. Until phase 3, "Scan Wifi" in the tray only refreshes the cached results.
+- **Scan policy (2026-12-06, after investigating N3; user chose options 1 + 2):**
+  - **Periodic refresh:** active scan whenever the interface is up but not associated; while associated, at most every 10 minutes (`SetActiveScanInterval()`, 0 = never), cached results otherwise.
+  - **Explicit actions** (`ScanWifi()`): tray "Scan Wifi" always scans; opening the tray menu scans if the last active scan is over 60 s old (deferred until the menu is shown); wificonfig "Rescan" always scans.
+  - **Taken from phase 3:** `setActiveScanTimeout` (menu open) now calls `StartMonitoring(false)`, so it does one refresh instead of two.
+  - Tested with a fake nmdaemon; see `PROBLEMS.md` N2.
+- **Phase 3: DONE (2026-12-06).** S1, S4 (tray side), S5, S6, M2, M3, M4 and M5 fixed.
+  - **Structure:** `programInit` builds only the menu skeleton. `UpdateStatus()` (→ `UpdateWifiStatus` / `UpdateWiredStatus` / `UpdateNetworkList`) is the only place that sets the icon, status entry, tooltip and network entries. It runs once at init and then on `statusUpdated()`.
+  - **Menu open:** the menu appears at once; the refresh (plus an active scan if the last one is over 60 s old) runs right after and updates the open menu. This replaces the menu-open part of the scan-policy change above (no `StopMonitoring` / `StartMonitoring(false)` there any more).
+  - **Tested:** offscreen build of the tray (`QT_QPA_PLATFORM=offscreen`) against a fake nmdaemon, covering connected, AP not in the scan, disconnected, disabled, network gone or re-sorted, and wired with the cable plugged/unplugged. Not yet tested on the real desktop.
+  - **New findings:** M9 (no tray when started before nmdaemon) and M10 (hidden networks listed by BSSID), both open.
 
 ## Housekeeping
 - After each phase, mark the fixed IDs in `PROBLEMS.md`.

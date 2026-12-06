@@ -3,6 +3,8 @@
 
 #include "nmdaemonclient.h"
 #include <QTimer>
+#include <QHash>
+#include <QDateTime>
 
 struct WifiNetworkDetails
 {
@@ -37,6 +39,18 @@ protected:
 //    bool isWaitingForData;
     QTimer *timerMonitoring;
     NMDaemonSpy* spy;
+    // N2/N3 scan policy. While associated, every active scan makes
+    // wpa_supplicant re-run its roaming decision on the (unreliable) new
+    // results, which can cost a ~1 s reassociation plus a DHCP renewal.
+    // So while associated, the periodic refresh does an active scan only every
+    // activeScanIntervalMsec (0 = never) and otherwise reads the cache.
+    static constexpr int ACTIVE_SCAN_INTERVAL_DEFAULT_MSEC = 600000;   // 10 min
+    // Retry delay for ScanWifi() requested during a running full refresh
+    static constexpr int SCAN_RETRY_MSEC = 500;
+    int activeScanIntervalMsec;
+    QHash<QString, QDateTime> lastActiveScan;   // ifname -> time of the last active scan attempt
+    // True if no active scan of this interface was attempted within max_age_msec
+    bool IsActiveScanDue(const QString&, int max_age_msec) const;
     // N1: scan one wireless interface. Active scan (WIFI_SCAN) if 'active',
     // falling back to the cached results (WIFI_SCAN_RESULTS) when it fails.
     // Returns the DATA object, empty if both failed.
@@ -65,12 +79,18 @@ public:
     bool UpdateStatusInterfaces();
     bool UpdateStatusJails();
     bool UpdateStatusWifi();
-    // N1/N2: explicit active scan of one interface ("Scan Wifi", wificonfig
-    // "Rescan"). Emits wifiNetStatusUpdated() and statusUpdated().
-    // N3: with the current nmdaemon, an active scan briefly disconnects an
-    // associated interface (nmdaemon PROBLEMS.md D9) - call it only on an
-    // explicit user request. The periodic refresh uses cached results.
-    bool ScanWifi(QString);
+    // N1/N2: active scan of one interface on an explicit user request ("Scan
+    // Wifi", opening the tray menu, wificonfig "Rescan"). Emits
+    // wifiNetStatusUpdated() and statusUpdated().
+    // max_age_msec > 0: skip the scan (return true) if one was attempted
+    // within that time - e.g. for a menu opened several times in a row.
+    // N3: on an associated interface this may make wpa_supplicant roam to
+    // another access point (nmdaemon PROBLEMS.md D9) - only for user actions.
+    bool ScanWifi(QString, int max_age_msec = 0);
+    // N2: how often the periodic refresh may do an active scan of an
+    // associated interface (msec, 0 = never; default 10 min). A disconnected
+    // interface is always scanned actively - there is nothing to roam away from.
+    void SetActiveScanInterval(int);
     // S3: administrative UP flag from IF_LIST (unlike STATUS, which is NO_CARRIER
     // both for a disabled interface and for an enabled but unassociated wlan).
     // Unknown interface (no IF_LIST data yet) -> true, so it is not skipped.

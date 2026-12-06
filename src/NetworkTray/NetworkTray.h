@@ -28,17 +28,17 @@ class NetworkTray : public QDialog {
 
 private:
     static inline const QString IF_WIFI_PREFIX = "wlan";
-    static constexpr short UPDATE_MSEC = 5000;
     static constexpr short WIFI_CONNECT_MAX_RETRIES = 5;
     static constexpr short WIFI_CONNECT_RETRY_MSEC = 3000;
     static constexpr int IDLE_REFRESH_TIME_MSEC = 180000;
     static constexpr int ACTIVE_REFRESH_TIME_MSEC = 60000;
+    // N2: opening the menu starts an active scan only if the last one is older
+    static constexpr int MENU_SCAN_MAX_AGE_MSEC = 60000;
 
 public:
    NetworkTray(NMDaemonCheckStatus* nmds);
    ~NetworkTray();
    void programInit(QString);
-   std::unique_ptr<ethernetconfig> dialogEthernetConfig;
 
 private slots:
    void onActivated(QSystemTrayIcon::ActivationReason);
@@ -82,7 +82,8 @@ protected:
    QIcon IconWiredConnect;  // nm-adhoc
    QIcon IconWiredDisconnect;   // nm-no-connection
    QIcon IconWifiConnect;   // nm-signal-100
-   QIcon IconWifiDisconnect;    // nm-signal-00
+   QIcon IconWifiConnect00;    // nm-signal-00: connected, very weak signal
+   QIcon IconWifiNoConnection; // nm-no-connection: not connected (S5)
    QIcon IconWifiConnect25; // nm-signal-25
    QIcon IconWifiConnect50; // nm-signal-50
    QIcon IconWifiConnect75; // nm-signal-75
@@ -93,7 +94,6 @@ protected:
    QIcon IconReset;
    QIcon IconScan;
    QIcon IconSave;
-   QDateTime LastUpdateTime;
    ethernetconfig *EthConfig;
    wificonfigwidgetbase *WlanConfig;
 private:
@@ -108,6 +108,11 @@ private:
    QFileSystemWatcher *fileWatcherClosed;
    void setTrayIcon();
    QIcon getWifiIcon(int power);
+   // UpdateStatus() parts (phase 3)
+   void UpdateWifiStatus();
+   void UpdateWiredStatus();
+   void UpdateNetworkList(const QString&);  // arg: connected SSID, left out of the list
+   QString getIPv4Address() const;
    QString getWifiStatusLine(QPair<QString,int>, bool);
    bool isNetworkConfigured(QString);
    QString ifconfigOutput;
