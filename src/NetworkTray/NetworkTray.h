@@ -5,6 +5,8 @@
 #include <QFileSystemWatcher>
 #include <QSystemTrayIcon>
 #include <QMenu>
+#include <QElapsedTimer>
+#include <QTimer>
 
 #include "netKey.h"
 #include "../backend/backend-network.h"
@@ -32,6 +34,11 @@ private:
     static constexpr int ACTIVE_REFRESH_TIME_MSEC = 60000;
     // N2: opening the menu starts an active scan only if the last one is older
     static constexpr int MENU_SCAN_MAX_AGE_MSEC = 60000;
+    // D16a: after WPA_CONNECT answered CONNECTING (wpa_supplicant still
+    // trying), the status is refreshed this often until wlan is connected...
+    static constexpr int PENDING_CONNECT_POLL_MSEC = 5000;
+    // ...or until this time has passed (nmdaemon itself has already waited ~45 s)
+    static constexpr int PENDING_CONNECT_MAX_MSEC = 120000;
 
 public:
    NetworkTray(NMDaemonCheckStatus* nmds);
@@ -53,6 +60,7 @@ private slots:
    //void slotGetNetKey(QAction* act);
    void slotConnect();
    void slotShowIfStatus();
+   void pendingConnectPoll();
 
 protected:
    static constexpr short NUM_SEPARATORS = 3;
@@ -102,6 +110,16 @@ private:
    bool askNetworkKey(const QString& ssid, const QString& title, QString* key);
    void connectToNetwork(const QString& ssid, int netid);
    void reportConnectResult(const QString& ssid, const QString& result, const QJsonObject& data);
+   // D16a "connecting" state: set when WPA_CONNECT answered CONNECTING,
+   // ended by UpdateWifiStatus() (connected, connected elsewhere, time limit)
+   // or by a new connect operation
+   QString pendingConnectSsid;
+   QElapsedTimer pendingConnectTime;
+   QTimer *pendingConnectTimer;
+   void startPendingConnect(const QString& ssid);
+   void endPendingConnect();
+   void checkPendingConnect(const QString& connected_ssid);
+   void notify(const QString& message, QSystemTrayIcon::MessageIcon icon = QSystemTrayIcon::Information);
    QFileSystemWatcher *fileWatcherClosed;
    void setTrayIcon();
    QIcon getWifiIcon(int power);

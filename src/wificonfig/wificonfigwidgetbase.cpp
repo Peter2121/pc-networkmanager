@@ -1205,6 +1205,14 @@ void wificonfigwidgetbase::SlotConnectSuccess(int)
 
 void wificonfigwidgetbase::SlotConnectError(int netid, QString result)
 {
+    // D16a: not an error - wpa_supplicant keeps trying to connect
+    if(result == QString::fromStdString(JSON_PARAM_CONNECTING))
+    {
+        QMessageBox::information(this, QString("Wi-Fi"),
+                                 QString("Still connecting to network %1.\n"
+                                         "wpa_supplicant keeps trying; refresh the list later to see the result.").arg(netid));
+        return;
+    }
     // X1: QString(netid) made a one-character string from the int; the
     // result (TIMEOUT, NETID MISMATCH, ...) is meaningful since nmdaemon D4c
     QMessageBox::information(this, QString("ERROR"),

@@ -5,6 +5,7 @@
 #include <QTimer>
 #include <QHash>
 #include <QDateTime>
+#include <QSet>
 
 struct WifiNetworkDetails
 {
@@ -49,6 +50,13 @@ protected:
     static constexpr int SCAN_RETRY_MSEC = 500;
     int activeScanIntervalMsec;
     QHash<QString, QDateTime> lastActiveScan;   // ifname -> time of the last active scan attempt
+    // Creation time: for the periodic refresh, an associated interface that
+    // was never scanned actively counts as scanned at this time (see
+    // UpdateStatusWifi())
+    QDateTime createdTime;
+    // D16a: interfaces where wpa_supplicant is still trying to connect after a
+    // WPA_CONNECT answered CONNECTING - no active scan by the refresh there
+    QSet<QString> connectPendingIfs;
     // True if no active scan of this interface was attempted within max_age_msec
     bool IsActiveScanDue(const QString&, int max_age_msec) const;
     // N1: scan one wireless interface. Active scan (WIFI_SCAN) if 'active',
@@ -91,6 +99,12 @@ public:
     // associated interface (msec, 0 = never; default 10 min). A disconnected
     // interface is always scanned actively - there is nothing to roam away from.
     void SetActiveScanInterval(int);
+    // D16a: while wpa_supplicant is still trying to connect an interface
+    // (WPA_CONNECT answered CONNECTING), the periodic refresh reads only the
+    // cached scan results there. Its active scans (every refresh of an
+    // unassociated interface) would compete with wpa_supplicant's own scans
+    // and association attempts.
+    void SetConnectPending(const QString& ifname, bool pending);
     // S3: administrative UP flag from IF_LIST (unlike STATUS, which is NO_CARRIER
     // both for a disabled interface and for an enabled but unassociated wlan).
     // Unknown interface (no IF_LIST data yet) -> true, so it is not skipped.

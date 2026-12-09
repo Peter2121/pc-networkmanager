@@ -58,6 +58,9 @@ NetworkTray::NetworkTray(NMDaemonCheckStatus* nmds) : QDialog()
      runCommandProc = nullptr;
      getIfProc = nullptr;
      trayActionGroup = nullptr;
+     pendingConnectTimer = new QTimer(this);
+     pendingConnectTimer->setInterval(PENDING_CONNECT_POLL_MSEC);
+     connect(pendingConnectTimer, &QTimer::timeout, this, &NetworkTray::pendingConnectPoll);
      qRegisterMetaType<QSharedPointer<QVector<QJsonObject>>>();
 }
 
@@ -254,6 +257,9 @@ void NetworkTray::slotConnect()
     qDebug() << "slotConnect " << ssid;
     if(ssid.isEmpty())
         return;
+    // D16a: a new attempt replaces a previous one still in progress
+    if(!pendingConnectSsid.isEmpty())
+        endPendingConnect();
 
     beginWifiOperation();
     // A local class of a member function has the member function's access
@@ -348,12 +354,13 @@ void NetworkTray::connectToNetwork(const QString& ssid, int netid)
     QJsonObject data;
     QString result = nmdStatus->ConnectWifiNetworkGetResult(IfName, ssid, netid, &data);
 
-    // W1: TIMEOUT = wpa_state never reached COMPLETED - most often a wrong key
-    // (or the network is out of range). For a secured network, offer once to
-    // enter the key again. A plain ERROR no longer opens the key dialog: it
-    // means the request could not even be attempted.
-    if( ( (result == QString::fromStdString(JSON_DATA_ERR_TIMEOUT)) ||
-          (result == QString::fromStdString(JSON_DATA_ERR_AUTH_FAILED)) ) &&
+    // W1/D16a: nmdaemon reports a rejected key as AUTHENTICATION FAILED, as
+    // soon as wpa_supplicant sees it (4-way handshake failed, or the network
+    // temporarily disabled with reason=WRONG_KEY). Only then is the key asked
+    // for again, once. TIMEOUT no longer means "probably a wrong key": a
+    // connection still being searched for is CONNECTING now, and TIMEOUT only
+    // comes after nmdaemon's interface reset.
+    if( (result == QString::fromStdString(JSON_DATA_ERR_AUTH_FAILED)) &&
         isSecuredNetwork(ssid) )
     {
         QString key;
@@ -375,6 +382,14 @@ void NetworkTray::reportConnectResult(const QString& ssid, const QString& result
     // the debug log). Success needs no message - the tray shows the network.
     if(result == QString::fromStdString(JSON_PARAM_SUCC))
         return;
+    // D16a: not connected yet, but wpa_supplicant keeps trying - not an error.
+    // The tray shows "connecting" and follows the status until it is
+    // connected (or gives up showing it after PENDING_CONNECT_MAX_MSEC).
+    if(result == QString::fromStdString(JSON_PARAM_CONNECTING))
+    {
+        startPendingConnect(ssid);
+        return;
+    }
     QString message;
     if(result == QString::fromStdString(JSON_DATA_ERR_NETID_MISMATCH))
     {
@@ -383,10 +398,11 @@ void NetworkTray::reportConnectResult(const QString& ssid, const QString& result
         if(!other.isEmpty())
             message += "\n" + tr("%1 is connected to %2 instead.").arg(IfName, other);
     }
-    else if( (result == QString::fromStdString(JSON_DATA_ERR_TIMEOUT)) ||
-             (result == QString::fromStdString(JSON_DATA_ERR_AUTH_FAILED)) )
-        message = tr("Could not connect to %1: no connection within the time limit.\n"
-                     "The network may be out of range, or the key may be wrong.").arg(ssid);
+    else if(result == QString::fromStdString(JSON_DATA_ERR_AUTH_FAILED))
+        message = tr("Could not connect to %1: the network key was rejected.").arg(ssid);
+    else if(result == QString::fromStdString(JSON_DATA_ERR_TIMEOUT))
+        message = tr("Could not connect to %1: %2 got no connection,\n"
+                     "even after resetting the interface.").arg(ssid, IfName);
     else if(result == QString::fromStdString(JSON_DATA_ERR_NOT_AVAILABLE))
         message = tr("The network %1 is not available.").arg(ssid);
     else if(result == NMDaemonClient::WIFI_CONNECT_TRANSPORT_ERROR)
@@ -395,6 +411,68 @@ void NetworkTray::reportConnectResult(const QString& ssid, const QString& result
     else
         message = tr("Could not connect to %1 (%2).").arg(ssid, result);
     QMessageBox::warning(this, tr("Wi-Fi"), message);
+}
+
+void NetworkTray::startPendingConnect(const QString& ssid)
+{
+    qDebug() << "startPendingConnect: " << IfName << " still connecting to " << ssid;
+    pendingConnectSsid = ssid;
+    pendingConnectTime.start();
+    nmdStatus->SetConnectPending(IfName, true);
+    pendingConnectTimer->start();
+    notify(tr("Still connecting to %1...\n"
+              "The connection will be shown as soon as it is established.").arg(ssid));
+}
+
+void NetworkTray::endPendingConnect()
+{
+    qDebug() << "endPendingConnect: " << IfName << " " << pendingConnectSsid;
+    pendingConnectSsid.clear();
+    pendingConnectTimer->stop();
+    nmdStatus->SetConnectPending(IfName, false);
+}
+
+void NetworkTray::checkPendingConnect(const QString& connected_ssid)
+{
+    if(pendingConnectSsid.isEmpty())
+        return;
+    const QString ssid = pendingConnectSsid;
+    if(connected_ssid == ssid)
+    {
+        endPendingConnect();
+        notify(tr("Connected to %1.").arg(ssid));
+    }
+    else if(!connected_ssid.isEmpty())
+    {
+        // wpa_supplicant found another configured network first
+        endPendingConnect();
+        notify(tr("Could not connect to %1.\n%2 is connected to %3 instead.").arg(ssid, IfName, connected_ssid),
+               QSystemTrayIcon::Warning);
+    }
+    else if(pendingConnectTime.elapsed() > PENDING_CONNECT_MAX_MSEC)
+    {
+        // wpa_supplicant doesn't give up on an enabled network: say so
+        endPendingConnect();
+        notify(tr("Not connected to %1 yet.\n"
+                  "The network may be out of range; wpa_supplicant keeps trying in the background.").arg(ssid),
+               QSystemTrayIcon::Warning);
+    }
+}
+
+void NetworkTray::pendingConnectPoll()
+{
+    // Status only: SetConnectPending() keeps the refresh from scanning actively
+    if(pendingConnectSsid.isEmpty() || connectInProgress)
+        return;
+    nmdStatus->UpdateStatus();
+}
+
+void NetworkTray::notify(const QString& message, QSystemTrayIcon::MessageIcon icon)
+{
+    // Non-modal: a balloon from the tray icon
+    qDebug() << "notify: " << IfName << " " << message;
+    if(TrayIcon != nullptr)
+        TrayIcon->showMessage(tr("Wi-Fi") + " (" + IfName + ")", message, icon, 10000);
 }
 
 void NetworkTray::UpdateStatus()
@@ -414,6 +492,8 @@ void NetworkTray::UpdateWifiStatus()
     const QPair<QString,int> wifi_status = nmdStatus->GetLastIfWifiNetwork(IfName);
     const QString ip4 = getIPv4Address();
     QString tooltip;
+    // D16a: may end the "connecting" state (connected / elsewhere / time limit)
+    checkPendingConnect(wifi_status.first);
     if(!wifi_status.first.isEmpty())
     {
         int power = wifi_status.second;
@@ -437,7 +517,10 @@ void NetworkTray::UpdateWifiStatus()
     {
         LastWifiNetwork.clear();
         LastWifiPower = 0;
-        const QString state = nmdStatus->isUp(IfName) ? tr("disconnected") : tr("disabled");
+        QString state = nmdStatus->isUp(IfName) ? tr("disconnected") : tr("disabled");
+        // D16a: wpa_supplicant is still trying to connect
+        if(!pendingConnectSsid.isEmpty())
+            state = tr("connecting to %1...").arg(pendingConnectSsid);
         StatusAction->setText(">>> " + state + " <<<");
         // S5: own "no connection" icon - it used to be the same icon as a very
         // weak signal (nm-signal-00)
@@ -675,7 +758,10 @@ void NetworkTray::setActiveScanTimeout()
         if(connectInProgress)
             return;
         nmdStatus->UpdateStatus();
-        if(IsWireless)
+        // D16a: no automatic scan while wpa_supplicant is still trying to
+        // connect - it would compete with its own scans and association
+        // attempts (the explicit Scan action still scans)
+        if(IsWireless && pendingConnectSsid.isEmpty())
             nmdStatus->ScanWifi(IfName, MENU_SCAN_MAX_AGE_MSEC);
     });
 }

@@ -338,9 +338,12 @@ QString NMDaemonClient::ConnectWifiNetworkGetResult(QString ifname, QString ssid
 // W1: one WPA_CONNECT, with its result interpreted. Connects by network id if
 // netid >= 0, else by SSID; ssid should be given in both cases (used to
 // recognize a NETID MISMATCH that still joined the requested SSID).
-// Returns JSON_PARAM_SUCC or the failure reason: nmdaemon's RESULT (TIMEOUT,
-// NETID MISMATCH, ERROR, NOT AVAILABLE, ...) or WIFI_CONNECT_TRANSPORT_ERROR
-// when nmdaemon could not be asked at all. *data receives nmdaemon's DATA (the
+// Returns JSON_PARAM_SUCC, JSON_PARAM_CONNECTING (D16a: not connected yet,
+// wpa_supplicant keeps trying - not a failure) or the failure reason:
+// nmdaemon's RESULT (AUTHENTICATION FAILED, NETID MISMATCH, TIMEOUT, ERROR,
+// NOT AVAILABLE, ...) or WIFI_CONNECT_TRANSPORT_ERROR when nmdaemon could not
+// be asked at all. errorWifiConnect is emitted for everything but SUCCESS,
+// CONNECTING included (its users decide how to show it). *data receives nmdaemon's DATA (the
 // wpa_supplicant status after the attempt), or {"ERROR": <message>} on a
 // transport error.
 // Synchronous like every request here (nested event loop). Also emits the

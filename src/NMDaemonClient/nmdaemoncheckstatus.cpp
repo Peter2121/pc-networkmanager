@@ -6,6 +6,7 @@ NMDaemonCheckStatus::NMDaemonCheckStatus(int refresh_time, QString socket_path) 
                                                               activeScanIntervalMsec(ACTIVE_SCAN_INTERVAL_DEFAULT_MSEC)
 {
     spy = nullptr;
+    createdTime = QDateTime::currentDateTime();
     timerMonitoring = new QTimer(this);
     timerMonitoring->setInterval(refreshTime);
     connect(timerMonitoring, &QTimer::timeout, this, &NMDaemonCheckStatus::UpdateStatus);
@@ -135,9 +136,22 @@ bool NMDaemonCheckStatus::UpdateStatusWifi()
         // - associated: active scan only every activeScanIntervalMsec
         //   (default 10 min, 0 = never), the cached results otherwise.
         // Explicit user actions use ScanWifi().
+        // - wpa_supplicant still trying to connect (D16a, SetConnectPending()):
+        //   cached results only, nothing that competes with its own scans.
+        // - associated, but never scanned actively by this client (e.g. at
+        //   the tray's start): the interval counts from the client's
+        //   creation. An immediate active scan used to make wpa_supplicant
+        //   re-run its network selection at every tray start - and switch to
+        //   a higher-priority network the scan found, with a short
+        //   disconnection (nmdaemon D17), seen 2026-12-09 22:42.
+        //   ScanWifi() (menu, Scan action) is not affected.
         const bool associated = (getIfMedia(s).first == "ASSOCIATED");
-        const bool active = !associated ||
-                            ( (activeScanIntervalMsec > 0) && IsActiveScanDue(s, activeScanIntervalMsec) );
+        const bool periodic_scan_due = lastActiveScan.contains(s) ?
+                    IsActiveScanDue(s, activeScanIntervalMsec) :
+                    (createdTime.msecsTo(QDateTime::currentDateTime()) >= activeScanIntervalMsec);
+        const bool active = !connectPendingIfs.contains(s) &&
+                            ( !associated ||
+                              ( (activeScanIntervalMsec > 0) && periodic_scan_due ) );
         json_object = ScanWifiInterface(s, active);
         if(json_object.isEmpty())
         {
@@ -231,6 +245,14 @@ bool NMDaemonCheckStatus::IsActiveScanDue(const QString& ifname, int max_age_mse
 void NMDaemonCheckStatus::SetActiveScanInterval(int msec)
 {
     activeScanIntervalMsec = (msec > 0) ? msec : 0;
+}
+
+void NMDaemonCheckStatus::SetConnectPending(const QString& ifname, bool pending)
+{
+    if(pending)
+        connectPendingIfs.insert(ifname);
+    else
+        connectPendingIfs.remove(ifname);
 }
 
 bool NMDaemonCheckStatus::ScanWifi(QString ifname, int max_age_msec)
